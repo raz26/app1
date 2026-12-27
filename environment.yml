@@ -1,0 +1,15 @@
+name: bondtracker
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - numpy>=2.0
+  - pandas>=2.2
+  - scipy>=1.13
+  - streamlit>=1.56
+  - altair>=5.5
+  - openpyxl>=3.1
+  - xlsxwriter>=3.2
+  - python-calamine>=0.3   # optional: reads Excel files faster, and .xls and .xlsb at all
+  - pytest>=8              # optional: only for the tests
