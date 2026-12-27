@@ -131,19 +131,26 @@ class _Model:
 
         # Issuers. The limit is measured against the weights from the file and covers
         # every index bond of the issuer, whether it can be bought or not.
-        room = np.inf if settings.issuer is None else max(settings.issuer - MARGIN, 0.0)
+        def caps(index: pd.Series) -> np.ndarray:
+            if settings.issuer is None:
+                return np.full(len(index), 100.0)
+            most = np.minimum(index.to_numpy(float) + max(settings.issuer - MARGIN, 0.0), 100.0)
+            # Slightly less, so that the limit also holds for shares of the invested amount as
+            # long as the cash is at most MOST_CASH.
+            return most * (1 - MOST_CASH / 100)
+
         self.issuer, names = pd.factorize(buy["issuer"])
-        self.issuer_index = (
-            bonds.groupby("issuer")["index_weight"].sum().reindex(names).to_numpy(float))
-        self.issuer_cap = np.minimum(self.issuer_index + room, 100.0)
+        index = bonds.groupby("issuer")["index_weight"].sum().reindex(names)
+        self.issuer_index = index.to_numpy(float)
+        self.issuer_cap = caps(index)
         # Issuers written with several tickers: the limit also holds for each ticker.
         self.ticker = np.full(n, -1)
         self.ticker_cap = np.empty(0)
         split = buy["issuer"].isin(universe.merged).to_numpy()
         if split.any():
             self.ticker[split], tickers = pd.factorize(buy.loc[split, "ticker"])
-            index = bonds.groupby("ticker")["index_weight"].sum().reindex(tickers)
-            self.ticker_cap = np.minimum(index.to_numpy(float) + room, 100.0)
+            self.ticker_cap = caps(
+                bonds.groupby("ticker")["index_weight"].sum().reindex(tickers))
 
         # Largest and smallest position per bond
         self.cap = self.issuer_cap[self.issuer].copy()
@@ -209,7 +216,6 @@ class _Model:
         j, t = len(self.issuer_cap), len(self.ticker_cap)
         self.rows = rows = 1 + r + j + t
         self.band_rows = slice(1, 1 + r)
-        self.cap_rows = slice(1 + r, rows)
         self.caps = np.concatenate([self.issuer_cap, self.ticker_cap])
 
         split = np.flatnonzero(self.ticker >= 0)
@@ -240,14 +246,15 @@ class _Model:
         program.add(unit(0, 1), UNINVESTED)
         # Issuers: overweight in steps up to the limit, underweight in steps down to zero
         scale = self.settings.issuer or 0.2
-        rest = self.issuer_cap - self.issuer_index
+        level = np.minimum(self.issuer_index, self.issuer_cap)
+        rest = self.issuer_cap - level
         for step in range(OVER_STEPS):
             part = np.minimum(rest, scale / OVER_STEPS)
             rest = rest - part
             program.add(unit(1 + r, j, -1.0), (step + 0.5) / OVER_STEPS, part)
         if self.settings.issuer is None:
             program.add(unit(1 + r, j, -1.0), 1.5, rest)
-        rest = self.issuer_index
+        rest = level
         for size, cost in UNDER_STEPS:
             part = np.minimum(rest, size * scale)
             rest = rest - part
@@ -255,7 +262,7 @@ class _Model:
         if t:
             program.add(unit(1 + r + j, t), 0.0, self.ticker_cap)
         program.finish()
-        self.right = np.concatenate([[100.0], self.targets, self.issuer_index, self.ticker_cap])
+        self.right = np.concatenate([[100.0], self.targets, level, self.ticker_cap])
 
     def _solve(self, low: np.ndarray, high: np.ndarray) -> np.ndarray:
         """The best weights with low <= weight <= high."""
@@ -383,17 +390,15 @@ class _Model:
         other = self._adjust(weights, on_grid, choice=optional)
         return min(current, other, key=self._violation)
 
-    def _adjust(self, weights, on_grid, frozen=None, choice=None, strict=True) -> np.ndarray:
+    def _adjust(self, weights, on_grid, frozen=None, choice=None) -> np.ndarray:
         """Change the weights as little as possible so that all limits hold.
 
         ``on_grid`` positions sit on their lot grid, ``frozen`` ones do not change,
         bonds in ``choice`` may be bought or left out, all others move freely.
-        ``strict``: the issuer limit also holds for shares of the invested amount.
         """
         nothing = np.zeros(self.n, bool)
         frozen = nothing if frozen is None else frozen
         choice = nothing if choice is None else choice
-        strict = strict and 100 - weights.sum() <= MOST_CASH
         held = np.flatnonzero((weights > ZERO) | choice)
         now, least, cap = weights[held], self.least[held], self.cap[held]
         fixed, optional = frozen[held], choice[held]
@@ -437,12 +442,9 @@ class _Model:
             unit = sp.csc_matrix((np.full(r, sign), (1 + k, k)), shape=(rows, r))
             columns.add(unit, self.prices, self.limits)
             columns.add(unit, self.prices * VIOLATION / MISMATCH)
-        cash = np.zeros((rows, 1))
-        cash[0] = 1.0
-        if strict:  # weight / (1 - cash) <= cap is the same as weight + cap * cash <= cap
-            cash[self.cap_rows, 0] = self.caps / 100
-        columns.add(sp.csc_matrix(cash), CASH, SMALL_CASH)
-        columns.add(sp.csc_matrix(cash), UNINVESTED)
+        cash = sp.csc_matrix(([1.0], ([0], [0])), shape=(rows, 1))
+        columns.add(cash, CASH, SMALL_CASH)
+        columns.add(cash, UNINVESTED)
         # The solver only takes a relative stopping rule. A constant in the objective that is
         # large compared with the other costs turns it into an absolute one.
         constant = columns.add(sp.csc_matrix((rows, 1)), 10.0, 1.0)
@@ -461,8 +463,6 @@ class _Model:
             columns.cost, integrality=columns.whole, bounds=Bounds(low, columns.high),
             constraints=LinearConstraint(columns.matrix, lower, upper),
             options={"time_limit": 15.0, "mip_rel_gap": GOOD_ENOUGH / 10})
-        if found.x is None and strict:
-            return self._adjust(weights, on_grid, frozen, choice, strict=False)
         result = np.zeros(self.n)
         if found.x is None:  # nothing found in time
             if not p:  # rounding down keeps every cap

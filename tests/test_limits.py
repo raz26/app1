@@ -138,6 +138,18 @@ def test_issuer_table_shows_the_weights_of_the_file(small):
     assert np.isclose(table["Portfolio %"].sum(), 100)
 
 
+@pytest.mark.parametrize("limit", [0.0, 0.0005, 0.2, None])
+def test_issuer_caps_leave_room_for_shares_of_the_invested_amount(small, limit):
+    """With up to 0.05% cash the limit has to hold for shares of the invested amount too."""
+    chosen = settings(issuer=limit, portfolio_value=5e9)
+    model = _Model(prepare(as_inputs(*small), chosen), chosen, nominal=True)
+    if limit is None:
+        assert (model.issuer_cap == 100).all()
+    else:
+        assert (model.issuer_cap / 0.9995 <= model.issuer_index + limit).all()
+    assert model.choose().sum() <= 100 + 1e-6  # solvable, even if the cap is below the index
+
+
 # --- number of bonds, spread over issuers ---------------------------------------
 
 @pytest.mark.parametrize("most", [600, 350, 250])
