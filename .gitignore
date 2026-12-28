@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.streamlit/
+.venv/
+.DS_Store
+
+# Index and portfolio data do not belong in the repository
+*.xlsx
+*.xlsm
+*.xls
+*.xlsb
+*.csv
