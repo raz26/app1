@@ -61,6 +61,10 @@ class Settings:
     max_bond_weight: float | None = None
     portfolio_value: float | None = None
 
+    # Only for rebalancing
+    turnover: float | None = None  # percent of the portfolio: purchases plus sales, by two
+    cash_flow: float = 0.0         # base currency; above 0: to invest, below 0: to pay out
+
     # How the files are read
     bucket_edges: tuple[float, ...] = (1, 3, 5, 7, 10, 15, 20, 30)
     as_of: date = field(default_factory=date.today)
@@ -81,6 +85,8 @@ class Settings:
             raise ValueError("Largest position must not be below the smallest one.")
         if self.portfolio_value is not None and not self.portfolio_value > 0:
             raise ValueError("Portfolio value must be positive.")
+        if self.turnover is not None and not self.turnover >= 0:
+            raise ValueError("Maximum turnover must be 0 or more.")
         edges = self.bucket_edges
         if not edges or list(edges) != sorted(set(edges)) or edges[0] < 0:
             raise ValueError("Maturity bucket limits must be increasing numbers.")

@@ -35,6 +35,7 @@ from .settings import MOST_CASH, Settings
 ZERO = 1e-7       # smaller weights are solver noise
 MARGIN = 1e-5     # limits are tightened by this much, so noise cannot break them
 SMALL_CASH = 0.02  # percent that may be left over by rounding to lots
+COARSE = 0.004    # lots above this percentage are rounded first
 
 # Costs in the objective, per 1% of weight
 MISMATCH = 10.0       # deviation from the index in duration, buckets, currency, ...
@@ -58,11 +59,17 @@ Progress = Callable[[float, str], None]
 
 @dataclass
 class Result:
-    holdings: pd.DataFrame  # one row per bond bought, with "weight" in percent
+    holdings: pd.DataFrame  # one row per bond in the portfolio, with "weight" in percent
     nominal: bool           # True: "nominal" and "value" are filled as well
     cash: float             # percent of the portfolio
     reasons: list[str]      # why some limits or bonds are out of reach
     seconds: float
+    trades: pd.DataFrame | None = None  # only for rebalancing, see ``rebalance``
+
+    @property
+    def turnover(self) -> float:
+        """Purchases plus sales, by two, in percent of the portfolio."""
+        return 0.0 if self.trades is None else float(self.trades["trade"].abs().sum()) / 2
 
 
 @dataclass
@@ -103,7 +110,11 @@ def optimize(universe: Universe, settings: Settings, progress: Progress | None =
     report = progress or (lambda share, text: None)
     nominal = universe.has_lots and settings.portfolio_value is not None
     report(0.02, "Setting up the problem")
-    model = _Model(universe, settings, nominal)
+    model = _Model(universe, settings, settings.portfolio_value if nominal else None)
+    if not model.fits.any():
+        raise DataError(
+            "No bond can be bought: the smallest possible position in every bond is larger "
+            "than the issuer limit allows. Raise the issuer limit or the portfolio value.")
     weights = model.choose(report)
     if nominal:
         report(0.75, "Rounding to minimum amounts and increments")
@@ -111,7 +122,7 @@ def optimize(universe: Universe, settings: Settings, progress: Progress | None =
     report(1.0, "Done")
 
     held = np.flatnonzero(weights > ZERO)
-    holdings = model.buy.iloc[held].assign(weight=weights[held])
+    holdings = model.bonds.iloc[held].assign(weight=weights[held])
     if nominal:
         holdings["nominal"] = nominals[held]
         holdings["value"] = holdings["nominal"] * holdings["price"]
@@ -122,11 +133,21 @@ def optimize(universe: Universe, settings: Settings, progress: Progress | None =
 
 
 class _Model:
-    def __init__(self, universe: Universe, settings: Settings, nominal: bool) -> None:
-        self.settings, self.nominal = settings, nominal
-        bonds = universe.bonds
-        self.buy = buy = bonds[bonds["can_buy"]].reset_index(drop=True)
-        self.n = n = len(buy)
+    """All limits for the bonds that can be in the portfolio.
+
+    ``value`` is the size of the portfolio in base currency, or None if there are only weights.
+    ``choice`` says which bonds take part; without it, all that can be bought.
+    """
+
+    SPREAD = 1.0  # importance of an even overweight across the issuers
+
+    def __init__(self, universe: Universe, settings: Settings, value: float | None,
+                 choice: pd.Series | None = None) -> None:
+        self.settings, self.nominal = settings, value is not None
+        every = universe.bonds
+        self.bonds = bonds = every[every["can_buy"] if choice is None else choice].reset_index(
+            drop=True)
+        self.n = n = len(bonds)
         self.max_bonds = min(settings.max_bonds or n, n)
 
         # Issuers. The limit is measured against the weights from the file and covers
@@ -139,49 +160,51 @@ class _Model:
             # long as the cash is at most MOST_CASH.
             return most * (1 - MOST_CASH / 100)
 
-        self.issuer, names = pd.factorize(buy["issuer"])
-        index = bonds.groupby("issuer")["index_weight"].sum().reindex(names)
+        self.issuer, names = pd.factorize(bonds["issuer"])
+        index = every.groupby("issuer")["index_weight"].sum().reindex(names)
         self.issuer_index = index.to_numpy(float)
         self.issuer_cap = caps(index)
         # Issuers written with several tickers: the limit also holds for each ticker.
         self.ticker = np.full(n, -1)
         self.ticker_cap = np.empty(0)
-        split = buy["issuer"].isin(universe.merged).to_numpy()
+        split = bonds["issuer"].isin(universe.merged).to_numpy()
         if split.any():
-            self.ticker[split], tickers = pd.factorize(buy.loc[split, "ticker"])
+            self.ticker[split], tickers = pd.factorize(bonds.loc[split, "ticker"])
             self.ticker_cap = caps(
-                bonds.groupby("ticker")["index_weight"].sum().reindex(tickers))
+                every.groupby("ticker")["index_weight"].sum().reindex(tickers))
 
         # Largest and smallest position per bond
         self.cap = self.issuer_cap[self.issuer].copy()
         self.cap[split] = np.minimum(self.cap[split], self.ticker_cap[self.ticker[split]])
         if settings.max_bond_weight is not None:
             self.cap = np.minimum(self.cap, settings.max_bond_weight)
-        self.least = np.full(n, max(settings.min_weight, 10 * ZERO))
-        if nominal:
-            unit = buy["price"].to_numpy(float) * 100 / settings.portfolio_value
-            self.unit, self.piece = unit, buy["min_amount"].to_numpy(float)
-            self.increment = buy["increment"].to_numpy(float)
-            self.lot = self.increment * unit
-            lots = np.ceil(np.maximum(self.least - self.piece * unit, 0) / self.lot - 1e-9)
-            self.least = (self.piece + lots * self.increment) * unit
+        if value is not None:
+            self.unit = bonds["price"].to_numpy(float) * 100 / value
+            self.piece = bonds["min_amount"].to_numpy(float)
+            self.increment = bonds["increment"].to_numpy(float)
+            self.lot = self.increment * self.unit
+        self.least = self._on_grid(np.full(n, max(settings.min_weight, 10 * ZERO)))
         self.fits = self.least <= self.cap
-        if not self.fits.any():
-            raise DataError(
-                "No bond can be bought: the smallest possible position in every bond is larger "
-                "than the issuer limit allows. Raise the issuer limit or the portfolio value.")
+        self.high = np.where(self.fits, self.cap, 0.0)  # the most that can be held of a bond
         self._set_bands(universe)
         self._set_program()
+
+    def _on_grid(self, weight: np.ndarray) -> np.ndarray:
+        """The smallest amount that can be traded and is not below ``weight``."""
+        if not self.nominal:
+            return weight
+        lots = np.ceil(np.maximum(weight - self.piece * self.unit, 0) / self.lot - 1e-9)
+        return (self.piece + lots * self.increment) * self.unit
 
     # ----------------------------------------------------------------------
     # Targets and linear program
     # ----------------------------------------------------------------------
 
     def _set_bands(self, universe: Universe) -> None:
-        bonds, settings, buy = universe.bonds, self.settings, self.buy
-        weight = bonds["target_weight"]
-        contribution = weight * bonds["duration"] / 100
-        duration = buy["duration"].to_numpy(float) / 100
+        every, bonds, settings = universe.bonds, self.bonds, self.settings
+        weight = every["target_weight"]
+        contribution = weight * every["duration"] / 100
+        duration = bonds["duration"].to_numpy(float) / 100
         per_year = MISMATCH * 100 / max(contribution.sum(), 0.5)
 
         def limit(key: str) -> float:
@@ -192,8 +215,8 @@ class _Model:
                             float(contribution.sum()), limit("duration"), per_year)]
 
         def add(key: str, column: str, values: pd.Series, coef: np.ndarray, cost: float) -> None:
-            targets = values.groupby(bonds[column]).sum()
-            place = buy[column].to_numpy()
+            targets = values.groupby(every[column]).sum()
+            place = bonds[column].to_numpy()
             for label in universe.order[column]:
                 rows = np.flatnonzero(place == label)
                 self.bands.append(_Band(
@@ -233,17 +256,15 @@ class _Model:
             return sp.csc_matrix((np.full(count, sign), (first + k, k)), shape=(rows, count))
 
         self.program = program = _Columns()
-        # Bond weights in two parts: a normal position, and anything beyond it at a small
-        # cost, so that large issuers are held through several bonds.
-        self.normal = np.minimum(np.maximum(
-            self.buy["index_weight"].to_numpy(float) + 200 / self.max_bonds, self.least), self.cap)
-        program.add(self.per_bond)
-        program.add(self.per_bond, SECOND_BOND)
+        for matrix, cost in self._bond_columns():
+            program.add(matrix, cost)
         # Deviations within the limits, violations beyond them, money left over
+        beyond = []
         for sign in (-1.0, 1.0):
             program.add(unit(1, r, sign), self.prices, self.limits)
-            program.add(unit(1, r, sign), self.prices * VIOLATION / MISMATCH)
-        program.add(unit(0, 1), UNINVESTED)
+            beyond.append(program.add(unit(1, r, sign), self.prices * VIOLATION / MISMATCH))
+        beyond.append(program.add(unit(0, 1), UNINVESTED))
+        self.beyond = np.r_[tuple(beyond)]
         # Issuers: overweight in steps up to the limit, underweight in steps down to zero
         scale = self.settings.issuer or 0.2
         level = np.minimum(self.issuer_index, self.issuer_cap)
@@ -251,9 +272,9 @@ class _Model:
         for step in range(OVER_STEPS):
             part = np.minimum(rest, scale / OVER_STEPS)
             rest = rest - part
-            program.add(unit(1 + r, j, -1.0), (step + 0.5) / OVER_STEPS, part)
+            program.add(unit(1 + r, j, -1.0), self.SPREAD * (step + 0.5) / OVER_STEPS, part)
         if self.settings.issuer is None:
-            program.add(unit(1 + r, j, -1.0), 1.5, rest)
+            program.add(unit(1 + r, j, -1.0), self.SPREAD * 1.5, rest)
         rest = level
         for size, cost in UNDER_STEPS:
             part = np.minimum(rest, size * scale)
@@ -263,6 +284,14 @@ class _Model:
             program.add(unit(1 + r + j, t), 0.0, self.ticker_cap)
         program.finish()
         self.right = np.concatenate([[100.0], self.targets, level, self.ticker_cap])
+
+    def _bond_columns(self) -> tuple:
+        """Bond weights in two parts: a normal position, and anything beyond it at a small
+        cost, so that large issuers are held through several bonds."""
+        self.normal = np.minimum(np.maximum(
+            self.bonds["index_weight"].to_numpy(float) + 200 / self.max_bonds, self.least),
+            self.cap)
+        return (self.per_bond, 0.0), (self.per_bond, SECOND_BOND)
 
     def _solve(self, low: np.ndarray, high: np.ndarray) -> np.ndarray:
         """The best weights with low <= weight <= high."""
@@ -281,6 +310,38 @@ class _Model:
         x[use] = found.x
         return x[:n] + x[n:2 * n]
 
+    def _whole_numbers(self, columns: _Columns, low, matrix, lower, upper, beyond,
+                       seconds: float, gap: float) -> np.ndarray | None:
+        """Solve an integer program. None if nothing was found in time.
+
+        The solver may stop a little before the optimum, and then a limit can be missed by a hair
+        without need. So the program is solved again without those of the columns ``beyond`` the
+        limits that cost less than this ``gap``, or at least without the smallest of them.
+        """
+        def solve(high: np.ndarray, limit: float) -> np.ndarray | None:
+            found = milp(
+                columns.cost, integrality=columns.whole, bounds=Bounds(low, high),
+                constraints=LinearConstraint(matrix, lower, upper),
+                options={"time_limit": limit, "mip_rel_gap": gap})
+            return None if found.x is None else np.where(
+                columns.whole > 0, np.round(found.x), found.x)
+
+        best = solve(columns.high, seconds)
+        if best is None:
+            return None
+        missed, small = columns.cost[beyond] * best[beyond], gap * float(columns.cost @ best)
+        end = time.perf_counter() + seconds / 3
+        for share in (1.0, 0.3, 0.1, 0.03, 0.01):
+            slight, left = missed <= share * small, end - time.perf_counter()
+            if missed[slight].sum() <= 0.01 or left < 0.1:
+                break
+            high = columns.high.copy()
+            high[beyond[slight]] = 0.0
+            x = solve(high, left)
+            if x is not None and columns.cost[beyond] @ x[beyond] <= missed.sum() + small:
+                return x
+        return best
+
     def _gaps(self, weights: np.ndarray) -> np.ndarray:
         """How far each band is beyond its limit."""
         off = np.abs(self.per_bond[self.band_rows] @ weights - self.targets)
@@ -297,7 +358,7 @@ class _Model:
 
     def choose(self, report: Progress = lambda share, text: None) -> np.ndarray:
         """Weights with at most ``max_bonds`` positions, none below its smallest size."""
-        low, high = np.zeros(self.n), np.where(self.fits, self.cap, 0.0)
+        low, high = np.zeros(self.n), self.high.copy()
         weights = self._solve(low, high)
         self.unavoidable = self._violation(weights)
         for turn in range(100):
@@ -364,7 +425,7 @@ class _Model:
         """Weights and nominals on the lot grid of each bond."""
         # Bonds with large lots first, while all others can still move freely to make up
         # for the rounding. After that the small lots, which hardly matter one by one.
-        coarse = self.lot > 0.004
+        coarse = self.lot > COARSE
         rounded = self._adjust(weights, coarse)
         rounded = self._repair(weights, coarse, rounded)
         rounded = self._adjust(rounded, ~coarse, frozen=coarse)
@@ -436,15 +497,15 @@ class _Model:
                 sp.vstack([per_bond[:, picks] @ sp.diags(least[picks]), links]),
                 -MOVE * now[picks], 1.0, True)  # leaving out a bond held so far counts as a move
 
-        rows = self.rows + links.shape[0]
+        rows, beyond = self.rows + links.shape[0], []
         k = np.arange(r)
         for sign in (-1.0, 1.0):
             unit = sp.csc_matrix((np.full(r, sign), (1 + k, k)), shape=(rows, r))
             columns.add(unit, self.prices, self.limits)
-            columns.add(unit, self.prices * VIOLATION / MISMATCH)
+            beyond.append(columns.add(unit, self.prices * VIOLATION / MISMATCH))
         cash = sp.csc_matrix(([1.0], ([0], [0])), shape=(rows, 1))
         columns.add(cash, CASH, SMALL_CASH)
-        columns.add(cash, UNINVESTED)
+        beyond.append(columns.add(cash, UNINVESTED))
         # The solver only takes a relative stopping rule. A constant in the objective that is
         # large compared with the other costs turns it into an absolute one.
         constant = columns.add(sp.csc_matrix((rows, 1)), 10.0, 1.0)
@@ -459,16 +520,13 @@ class _Model:
             lower = np.concatenate([lower, np.full(p + 1, -np.inf)])
         low = np.zeros(columns.size)
         low[constant] = 1.0
-        found = milp(
-            columns.cost, integrality=columns.whole, bounds=Bounds(low, columns.high),
-            constraints=LinearConstraint(columns.matrix, lower, upper),
-            options={"time_limit": 15.0, "mip_rel_gap": GOOD_ENOUGH / 10})
+        x = self._whole_numbers(columns, low, columns.matrix, lower, upper, np.r_[tuple(beyond)],
+                                15.0, GOOD_ENOUGH / 10)
         result = np.zeros(self.n)
-        if found.x is None:  # nothing found in time
+        if x is None:  # nothing found in time
             if not p:  # rounding down keeps every cap
                 result[held] = start
             return result  # with a choice of bonds: empty, so the caller keeps what it has
-        x = np.where(columns.whole > 0, np.round(found.x), found.x)
         value = start + lot * x[up] - x[down]
         if p:
             value[picks] += least[picks] * x[bought]
@@ -483,28 +541,22 @@ class _Model:
     def reasons(self, weights: np.ndarray) -> list[str]:
         """Plain reasons for limits that cannot be met and bonds that cannot be bought."""
         texts = []
-        unfit = ~self.fits
+        unfit = self._too_large()
         if unfit.any():
-            groups = self.buy.loc[unfit, "currency"].value_counts()
+            groups = self.bonds.loc[unfit, "currency"].value_counts()
             allowed = "the issuer limit or the largest position allows" \
                 if self.settings.max_bond_weight else "the issuer limit allows"
             texts.append(
-                f"{unfit.sum():,} buyable bonds are too large for this portfolio: their smallest "
-                f"possible position is above what {allowed} "
-                f"({', '.join(f'{c} {k:,}' for c, k in groups.head(3).items())}).")
+                f"Too large for this portfolio: {unfit.sum():,} buyable bond"
+                f"{'s' if unfit.sum() > 1 else ''} "
+                f"({', '.join(f'{c} {k:,}' for c, k in groups.head(3).items())}), because the "
+                f"smallest possible position is above what {allowed}.")
 
         cash = 100 - weights.sum()
         missed = np.flatnonzero(self._gaps(weights) > MARGIN)
         if cash <= MOST_CASH and not len(missed):
             return texts
-        if self.unavoidable > 0.01:
-            which = "The other buyable bonds" if unfit.any() else "The buyable bonds"
-            texts.append(f"{which} cannot meet all limits together, whatever their number.")
-        else:
-            causes = [f"the maximum of {self.max_bonds:,} bonds"] * (self.max_bonds < self.n)
-            causes.append("the minimum amounts and increments" if self.nominal
-                          else "the smallest position")
-            texts.append(f"All limits could be met without {' and '.join(causes)}.")
+        texts.append(self._causes(np.count_nonzero(weights > ZERO)))
         if cash > MOST_CASH:
             return [*texts, self._why_cash(cash)]
 
@@ -512,26 +564,47 @@ class _Model:
             band = self.bands[k]
             if band.key in ("duration", "currency_duration"):
                 continue
-            rows = band.rows[self.fits[band.rows]]
+            rows = band.rows[self.high[band.rows] > 0]
             most = np.minimum(np.bincount(
-                self.issuer[rows], weights=self.cap[rows], minlength=len(self.issuer_cap)),
+                self.issuer[rows], weights=self.high[rows], minlength=len(self.issuer_cap)),
                 self.issuer_cap).sum()
             if most < band.target - band.limit:
-                texts.append(f"{band.label}: at most {most:.2f}% can be bought within the issuer "
+                texts.append(f"{band.label}: at most {most:.2f}% can be held within the issuer "
                              f"limit, the index has {band.target:.2f}%.")
-            elif len(rows) and self.least[rows].min() > 2 * band.limit:
-                texts.append(
-                    f"{band.label}: the smallest possible position is {self.least[rows].min():.2f}% "
-                    f"of the portfolio, too coarse to match {band.target:.2f}% within the limit.")
+            elif len(rows):
+                what, least = self._smallest(rows)
+                if least > 2 * band.limit:
+                    texts.append(
+                        f"{band.label}: the smallest possible {what} is {least:.2f}% of the "
+                        f"portfolio, too coarse to match {band.target:.2f}% within the limit.")
         return texts
+
+    def _smallest(self, rows: np.ndarray) -> tuple[str, float]:
+        """The smallest step that is possible in these bonds."""
+        return "position", float(self.least[rows].min())
+
+    def _too_large(self) -> np.ndarray:
+        """Bonds whose smallest possible position is above what the limits allow."""
+        return ~self.fits
+
+    def _causes(self, held: int) -> str:
+        """What keeps the limits from being met. ``held`` is the number of bonds."""
+        if self.unavoidable > 0.01:
+            which = "The other buyable bonds" if self._too_large().any() else "The buyable bonds"
+            return f"{which} cannot meet all limits together, whatever their number."
+        causes = []
+        if 0.8 * self.max_bonds <= held < self.n:
+            causes.append(f"the maximum of {self.max_bonds:,} bonds")
+        causes.append("the minimum amounts and increments" if self.nominal
+                      else "the smallest position")
+        return f"All limits could be met without {' and '.join(causes)}."
 
     def _why_cash(self, cash: float) -> str:
         """Why money is left over, from the most that the bonds could take."""
         limit, largest = self.settings.issuer, self.settings.max_bond_weight
-        cap = np.where(self.fits, self.cap, 0.0)
         room = np.minimum(np.bincount(
-            self.issuer, weights=cap, minlength=len(self.issuer_cap)), self.issuer_cap)
-        by_bond = np.sort(cap)[::-1][:self.max_bonds].sum()
+            self.issuer, weights=self.high, minlength=len(self.issuer_cap)), self.issuer_cap)
+        by_bond = np.sort(self.high)[::-1][:self.max_bonds].sum()
         by_issuer = np.sort(room)[::-1][:self.max_bonds].sum()
         text = f"{cash:.2f}% of the portfolio could not be invested within the limits."
         if largest is not None and by_bond < min(by_issuer, 100):

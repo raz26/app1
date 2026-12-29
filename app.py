@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+from dataclasses import replace
 from datetime import date
 
 import pandas as pd
@@ -12,10 +13,11 @@ import streamlit as st
 
 from fi_optimizer import charts, report
 from fi_optimizer.data import (
-    BUYABLE_FIELDS, INDEX_FIELDS, WEIGHTS_PART, WEIGHTS_VALUES, DataError, Inputs, Universe,
-    WeightsUnclear, guess_columns, prepare, read_table, sheet_names, to_text)
-from fi_optimizer.demo import demo_files
-from fi_optimizer.run import Portfolio, build
+    AMOUNTS, BUYABLE_FIELDS, CURRENT_FIELDS, INDEX_FIELDS, WEIGHTS_PART, WEIGHTS_VALUES, DataError,
+    Inputs, Universe, WeightsUnclear, guess_columns, portfolio_sheet, prepare, read_table,
+    sheet_names, to_text)
+from fi_optimizer.demo import demo_files, demo_portfolio
+from fi_optimizer.run import Portfolio, build, rebalance
 from fi_optimizer.settings import LIMITS, Settings, parse_edges
 
 FILE_TYPES = ["xlsx", "xlsm", "xls", "xlsb", "csv"]
@@ -57,15 +59,28 @@ def ask_settings() -> Settings:
         million = st.number_input(
             "Portfolio value (million, base currency)", value=None, min_value=0.001, step=50.0,
             placeholder="empty: weights only",
-            help="With a value, the result has nominals instead of weights only. The files "
-                 "then need the dirty price in base currency, the minimum amount and the "
-                 "minimum increment of each bond.")
+            help="Only for a new portfolio. With a value, the result has nominals instead of "
+                 "weights only. The files then need the dirty price in base currency, the "
+                 "minimum amount and the minimum increment of each bond.")
         values["portfolio_value"] = million * 1e6 if million else None
         values["min_weight"] = st.number_input(
-            "Smallest position (%)", value=default.min_weight, min_value=0.0, max_value=5.0,
-            step=0.01, format="%.3f")
+            "Smallest position or trade (%)", value=default.min_weight, min_value=0.0,
+            max_value=5.0, step=0.01, format="%.3f",
+            help="When rebalancing, no trade is smaller than this, except the sale of a complete "
+                 "position. Positions that are held already may be smaller.")
         values["max_bond_weight"] = optional_number(
             "Largest position (%)", 0.5, on=False, min_value=0.01, step=0.05, format="%.3f")
+
+        st.header("Rebalancing")
+        flow = st.number_input(
+            "Cash to invest (+) or pay out (-) (million)", value=0.0, step=1.0, format="%.3f",
+            help="In base currency. The trades then also invest this amount, or raise it by "
+                 "selling bonds.")
+        values["cash_flow"] = flow * 1e6
+        values["turnover"] = optional_number(
+            "Maximum turnover (%)", 5.0, on=False, min_value=0.0, step=0.5, format="%.2f",
+            help="Purchases plus sales, divided by two, in percent of the portfolio value. Without "
+                 "a maximum, only as much is traded as the limits and a close match need.")
 
         with st.expander("Buckets and data"):
             edges = st.text_input(
@@ -96,13 +111,14 @@ def ask_settings() -> Settings:
 # --------------------------------------------------------------------------
 
 @st.cache_data(show_spinner="Creating the example files")
-def example_files(day: date) -> tuple[bytes, bytes]:
+def example_files(day: date) -> tuple[bytes, ...]:
+    tables = demo_files(as_of=day)
     out = []
-    for table in demo_files(as_of=day):
+    for table in (*tables, demo_portfolio(*tables, as_of=day)):
         buffer = io.BytesIO()
         table.to_excel(buffer, index=False, engine="xlsxwriter")
         out.append(buffer.getvalue())
-    return out[0], out[1]
+    return tuple(out)
 
 
 @st.cache_data(show_spinner="Reading the file", max_entries=8)
@@ -127,7 +143,9 @@ def ask_file(title: str, content: bytes | None, name: str, key: str):
     sheet = None
     names = sheets(content, name)
     if len(names) > 1:
-        sheet = st.selectbox(f"Sheet of the {title}", names, key=f"{key}-sheet")
+        first = portfolio_sheet(names) if key == "current" else None
+        sheet = st.selectbox(f"Sheet of the {title}", names, key=f"{key}-sheet",
+                             index=names.index(first) if first else 0)
     mark = hashlib.sha256(content).hexdigest()[:12] + str(sheet)
     return load(content, name, sheet), f"{name}{f', sheet {sheet}' if sheet else ''}", mark
 
@@ -155,60 +173,64 @@ def used_columns(fields, chosen: dict) -> str:
     return " · ".join(f"{f.label}: **{plain(chosen[f.key])}**" for f in fields if chosen[f.key])
 
 
-def ask_inputs() -> tuple[Inputs, dict[str, str], str]:
+FILES = (  # key, name, what the user is asked for, explanation, columns
+    ("index", "Index file", "Index file: all bonds of the index with their weights",
+     "One row per bond: ID, ticker, index weight, duration, maturity, currency, rating, sector and "
+     "seniority.", INDEX_FIELDS),
+    ("buyable", "Buyable list", "Buyable list (optional): the bonds that can be bought",
+     "One row per bond with the same kind of ID as in the index file. For nominals also the dirty "
+     "price in base currency, minimum amount and minimum increment. Without this file every index "
+     "bond can be bought, unless the index file has a yes/no column for it.", BUYABLE_FIELDS),
+    ("current", "Current portfolio", "Current portfolio (only to rebalance): the bonds held now",
+     "One row per bond: ID and nominal, or ID and weight. The Excel file from this app can be used "
+     "as it is. For bonds without a price in the other files also the dirty price or the market "
+     "value in base currency.", CURRENT_FIELDS),
+)
+
+
+def ask_inputs() -> tuple[Inputs, dict[str, str], dict[str, str]]:
+    """The tables, a description of the files, and per file a key that changes with it."""
     st.subheader("1. Files")
     example = st.toggle("Use example data", help="An invented index with 18,000 bonds.")
-    left, right = st.columns(2)
-    if example:
-        index_file, buyable_file = example_files(date.today())
-        index_name, buyable_name = "example_index.xlsx", "example_buyable.xlsx"
-        left.download_button("Download the example index", index_file, index_name, EXCEL)
-        right.download_button("Download the example buyable list", buyable_file, buyable_name, EXCEL)
-    else:
-        upload = left.file_uploader(
-            "Index file: all bonds of the index with their weights", FILE_TYPES,
-            help="One row per bond: ID, ticker, index weight, duration, maturity, currency, "
-                 "rating, sector and seniority.")
-        listed = right.file_uploader(
-            "Buyable list (optional): the bonds that can be bought", FILE_TYPES,
-            help="One row per bond with the same kind of ID as in the index file. For nominals "
-                 "also the dirty price in base currency, minimum amount and minimum increment. "
-                 "Without this file every index bond can be bought, unless the index file has "
-                 "a yes/no column for it.")
-        index_file, index_name = (upload.getvalue(), upload.name) if upload else (None, "")
-        buyable_file, buyable_name = (listed.getvalue(), listed.name) if listed else (None, "")
-    try:
-        with left:
-            index, index_text, index_mark = ask_file("index file", index_file, index_name, "index")
-        with right:
-            buyable, buyable_text, buyable_mark = ask_file(
-                "buyable list", buyable_file, buyable_name, "buyable")
-    except DataError as error:
-        st.error(plain(error))
-        st.stop()
-    if index is None:
+    tables, texts, marks = {}, {}, {}
+    contents = example_files(date.today()) if example else (None,) * len(FILES)
+    for cell, content, (key, title, question, explanation, _) in zip(
+            st.columns(len(FILES)), contents, FILES):
+        with cell:
+            if example:
+                name = f"example_{title.lower().replace(' file', '').replace(' ', '_')}.xlsx"
+                st.download_button(f"Download the example {title.lower()}", content, name, EXCEL)
+            else:
+                upload = st.file_uploader(question, FILE_TYPES, help=explanation)
+                content, name = (upload.getvalue(), upload.name) if upload else (None, "")
+            try:
+                tables[key], texts[title], marks[key] = ask_file(title.lower(), content, name, key)
+            except DataError as error:
+                st.error(plain(error))
+                st.stop()
+    if tables["index"] is None:
         st.info("Select the index file to start, or switch on the example data.")
         st.stop()
 
     st.subheader("2. Data check")
-    required = {f.key for f in INDEX_FIELDS if f.required}
-    guess = guess_columns(index.columns, INDEX_FIELDS)
-    incomplete = any(guess[key] is None for key in required) or (
-        buyable is not None and guess_columns(buyable.columns, BUYABLE_FIELDS)["id"] is None)
+    given = [(key, title, fields) for key, title, _, _, fields in FILES if tables[key] is not None]
+    guesses = {key: guess_columns(tables[key].columns, fields) for key, _, fields in given}
+    required = {key: {f.key for f in fields if f.required and (key == "index" or f.key == "id")}
+                for key, _, fields in given}
+    incomplete = any(guesses[key][f] is None for key in guesses for f in required[key]) or (
+        "current" in guesses and not any(guesses["current"][f.key] for f in AMOUNTS))
+    columns = {key: {} for key in tables}
     with st.expander("Change the columns", expanded=incomplete):
-        st.markdown("**Index file**")
-        index_columns = ask_columns(index, INDEX_FIELDS, required, f"i{index_mark}")
-        buyable_columns = {}
-        if buyable is not None:
-            st.markdown("**Buyable list**")
-            buyable_columns = ask_columns(buyable, BUYABLE_FIELDS, {"id"}, f"b{buyable_mark}")
-    st.caption("Index file: " + used_columns(INDEX_FIELDS, index_columns))
-    if buyable is not None:
-        st.caption("Buyable list: " + used_columns(BUYABLE_FIELDS, buyable_columns))
+        for key, title, fields in given:
+            st.markdown(f"**{title}**")
+            columns[key] = ask_columns(tables[key], fields, required[key], f"{key}{marks[key]}")
+    for key, title, fields in given:
+        st.caption(f"{title}: {used_columns(fields, columns[key])}")
 
-    files = {"Index file": index_text, "Buyable list": buyable_text or "none"}
-    key = repr((index_mark, buyable_mark, index_columns, buyable_columns))
-    return Inputs(index, index_columns, buyable, buyable_columns), files, key
+    inputs = Inputs(tables["index"], columns["index"], tables["buyable"], columns["buyable"],
+                    current=tables["current"], current_columns=columns["current"])
+    return (inputs, {title: text or "none" for title, text in texts.items()},
+            {key: repr((marks[key], columns[key])) for key in tables})
 
 
 def ask_weights(problem: WeightsUnclear) -> str:
@@ -235,6 +257,18 @@ def show_data(universe: Universe, inputs: Inputs) -> None:
     cells[3].metric("Buyable bonds", f"{len(buy):,}")
     cells[4].metric("Buyable issuers", f"{buy['issuer'].nunique():,}")
     cells[5].metric("Index weight buyable", f"{buy['index_weight'].sum():.1f}%")
+    if universe.current is not None:
+        held, value = bonds[bonds["current"] > 0], universe.current.value
+        cells = st.columns(6)
+        cells[0].metric("Bonds held", f"{len(held):,}")
+        cells[1].metric("Issuers held", f"{held['issuer'].nunique():,}")
+        cells[2].metric("Value (million)", f"{value / 1e6:,.2f}" if value else "unknown",
+                        help="Portfolio value in base currency at the prices of the files, "
+                             "including the cash to invest or without the cash to pay out.")
+        cells[3].metric("Held, buyable", f"{held['can_buy'].sum():,}")
+        cells[4].metric("Held, not in the index", f"{(held['index_weight'] == 0).sum():,}")
+        sold = held.loc[held["must_sell"] != "", "current"].sum()
+        cells[5].metric("Has to be sold", f"{sold:.2f}%")
     warnings = [n.text for n in universe.notices if n.warning]
     if warnings:
         st.warning("\n".join(f"- {plain(text)}" for text in warnings))
@@ -263,57 +297,68 @@ def show_table(table: pd.DataFrame, **options) -> None:
 
     formats = {}
     for name in table.columns:
-        if name in ("Nominal", "Market value", "Minimum amount", "Increment", "Bonds"):
+        if name in ("Nominal", "Market value", "Trade value", "Minimum amount", "Increment",
+                    "Bonds") or name.endswith(" nominal"):
             formats[name] = digits(0)
         elif name == "Duration":
             formats[name] = digits(3)
         elif "%" in name or name == "Dirty price" or name.endswith(" duration"):
             formats[name] = digits(4)
-    st.dataframe(
-        table.style.format(formats), hide_index=True, width="stretch",
-        column_config={"Maturity": st.column_config.DateColumn(format="YYYY-MM-DD")}
-        if pd.api.types.is_datetime64_any_dtype(table.get("Maturity")) else None, **options)
+    columns = {"Reason": st.column_config.Column(width=125)} if "Reason" in table else {}
+    if pd.api.types.is_datetime64_any_dtype(table.get("Maturity")):
+        columns["Maturity"] = st.column_config.DateColumn(format="YYYY-MM-DD")
+    st.dataframe(table.style.format(formats), hide_index=True, width="stretch",
+                 column_config=columns, **options)
 
 
 def show_checks(checks: pd.DataFrame) -> None:
     """The limits with their units, and the status first."""
     symbol = {"Met": "✓ Met", "Not met": "✗ Not met", "Off": "– Off"}
     rows = []
-    for name, allowed, actual, unit, where, status in checks.itertuples(index=False):
+    for check in checks.to_dict("records"):
+        name, unit, allowed = check["Limit"], check["Unit"], check["Allowed"]
         end = {"%": "%", "years": " years"}.get(unit, "")
-        actual = round(actual, 4) + 0.0  # no "-0.0000"
         deviation = name != "Issuer overweight" and name.endswith(
             ("weight", "Duration", "duration"))
-        sign = "at least " if name == "Smallest position" else "±" if deviation else "at most "
-        rows.append({
-            "Status": symbol[status], "Limit": name,
-            "Allowed": allowed if allowed == "off" else f"{sign}{allowed:,g}{end}",
-            "Largest found": (f"{actual:+.4f}{end}" if deviation else f"{actual:.4f}{end}")
-            if unit else f"{actual:,.0f}",
-            "Where": where})
+
+        def text(value) -> str:
+            if pd.isna(value):
+                return ""
+            value = round(value, 4) + 0.0  # no "-0.0000"
+            return f"{value:{'+' if deviation else ''}.4f}{end}" if unit else f"{value:,.0f}"
+
+        sign = "at least " if name.startswith("Smallest") else "±" if deviation else "at most "
+        row = {"Status": symbol[check["Status"]], "Limit": name,
+               "Allowed": allowed if allowed == "off" else f"{sign}{allowed:,g}{end}"}
+        if "Before the trades" in check:
+            row["Before the trades"] = text(check["Before the trades"])
+        rows.append(row | {"Largest found": text(check["Largest deviation"]),
+                           "Where": check["Where"]})
     table = pd.DataFrame(rows)
+    if "Before the trades" in table:
+        table = table.rename(columns={"Largest found": "After the trades"})
     st.dataframe(table, hide_index=True, width="stretch", height=35 * len(table) + 38)
 
 
 def show_dimension(portfolio: Portfolio, column: str, title: str, colors: dict) -> None:
-    settings = portfolio.settings
+    settings, own = portfolio.settings, report.own_name(portfolio.result)
     table = report.breakdown(portfolio.universe, portfolio.result, column)
     limit = getattr(settings, "maturity" if column == "bucket" else column)
-    left, right = st.columns(2)
-    left.markdown(f"**Weight per {title.lower()}**")
-    left.altair_chart(
-        charts.compare(table, "Portfolio %", "Index %", "%", colors), width="stretch")
-    right.markdown("**Active weight against the limit**")
-    right.altair_chart(charts.active(table, "Active %", limit, "%", colors), width="stretch")
+    charted = [("%", f"Weight per {title.lower()}", "Active weight against the limit", limit)]
     if column == "currency":
+        charted.append(("duration", "Duration contribution per currency",
+                        "Active duration against the limit", settings.currency_duration))
+    for kind, first, second, most in charted:
+        unit = "%" if kind == "%" else "years"
+        before = f"Current {kind}" if f"Current {kind}" in table else None
         left, right = st.columns(2)
-        left.markdown("**Duration contribution per currency**")
+        left.markdown(f"**{first}**")
         left.altair_chart(charts.compare(
-            table, "Portfolio duration", "Index duration", "years", colors), width="stretch")
-        right.markdown("**Active duration against the limit**")
+            table, f"{own} {kind}", f"Index {kind}", unit, colors, before), width="stretch")
+        right.markdown(f"**{second}**")
         right.altair_chart(charts.active(
-            table, "Active duration", settings.currency_duration, "years", colors),
-            width="stretch")
+            table, own, f"Active {kind}", most, unit, colors,
+            table[before] - table[f"Index {kind}"] if before else None), width="stretch")
     show_table(table)
 
 
@@ -321,7 +366,8 @@ def show_issuers(portfolio: Portfolio, figures: dict, colors: dict) -> None:
     table = report.issuer_table(portfolio.universe, portfolio.result)
     limit = portfolio.settings.issuer
     st.markdown("**How far issuers are from their index weight**")
-    st.altair_chart(charts.issuer_histogram(table, limit, colors), width="stretch")
+    st.altair_chart(charts.issuer_histogram(
+        table, report.own_name(portfolio.result), limit, colors), width="stretch")
     missing = figures["Index weight of issuers that cannot be bought (%)"]
     count = figures["Issuers that can be bought"]
     if missing > 1:
@@ -333,9 +379,11 @@ def show_issuers(portfolio: Portfolio, figures: dict, colors: dict) -> None:
 
 def show(portfolio: Portfolio) -> None:
     result, universe, settings = portfolio.result, portfolio.universe, portfolio.settings
-    failed = portfolio.failed
+    failed, rebalanced = portfolio.failed, result.trades is not None
     if failed.empty:
-        st.success("All limits are met.", icon="✅")
+        st.success("All limits are met" + (
+            "." if not rebalanced else " after the trades." if len(result.trades) else
+            ", and no trade is necessary."), icon="✅")
     else:
         names = ", ".join(failed["Limit"].str.lower())
         st.error(f"Not all limits can be met. This is the closest portfolio found; it misses: "
@@ -344,29 +392,48 @@ def show(portfolio: Portfolio) -> None:
         st.markdown(f"- {plain(text)}")
 
     figures = report.key_figures(universe, result, settings)
-    cells = st.columns(5)
-    cells[0].metric("Bonds", f"{figures['Bonds']:,}")
-    cells[1].metric(f"Issuers (of {figures['Issuers that can be bought']:,} buyable)",
-                    f"{figures['Issuers']:,}")
-    cells[2].metric(f"Duration (index {figures['Index duration']:.3f})",
-                    f"{figures['Portfolio duration']:.3f}")
-    cells[3].metric("Largest issuer overweight", f"{portfolio.largest_overweight:.3f}%")
-    cells[4].metric("Cash", f"{figures['Cash (%)']:.4f}%")
+    cells = iter(st.columns(6 if rebalanced else 5))
+    if rebalanced:
+        buys = int((result.trades["trade"] > 0).sum())
+        next(cells).metric(f"Trades ({buys:,} buy, {len(result.trades) - buys:,} sell)",
+                           f"{len(result.trades):,}")
+        next(cells).metric("Turnover", f"{result.turnover:.2f}%",
+                           help="Purchases plus sales, divided by two.")
+        next(cells).metric(f"Bonds (before {figures['Bonds before the trades']:,})",
+                           f"{figures['Bonds']:,}")
+    else:
+        next(cells).metric("Bonds", f"{figures['Bonds']:,}")
+        next(cells).metric(f"Issuers (of {figures['Issuers that can be bought']:,} buyable)",
+                           f"{figures['Issuers']:,}")
+    next(cells).metric(f"Duration (index {figures['Index duration']:.3f})",
+                       f"{figures['Portfolio duration']:.3f}")
+    next(cells).metric("Largest issuer overweight", f"{portfolio.largest_overweight:.3f}%")
+    next(cells).metric("Cash", f"{figures['Cash (%)']:.4f}%")
 
     st.markdown("**Limits, checked again from the Excel file and the input files**")
     show_checks(portfolio.checks)
-    st.download_button("Download as Excel", portfolio.excel, "portfolio.xlsx", EXCEL,
+    if rebalanced and settings.cash_flow and universe.current.value:
+        st.caption(f"Before the trades: the bonds held now, as shares of the portfolio value "
+                   f"{'with the cash to invest' if settings.cash_flow > 0 else 'after the pay-out'}"
+                   f" ({universe.current.value:,.0f}).")
+    st.download_button("Download as Excel", portfolio.excel,
+                       "rebalancing.xlsx" if rebalanced else "portfolio.xlsx", EXCEL,
                        type="primary")
 
     theme = getattr(st.context, "theme", None)
     colors = charts.COLORS["dark" if getattr(theme, "type", None) == "dark" else "light"]
     dimensions = report.shown_dimensions(universe)
-    tabs = st.tabs(["Holdings", "Issuers", *dimensions.values()])
-    with tabs[0]:
+    bonds = ["Trades", "Target portfolio"] if rebalanced else ["Holdings"]
+    tabs = iter(st.tabs([*bonds, "Issuers", *dimensions.values()]))
+    if rebalanced:
+        with next(tabs):
+            st.caption("Current + trade = target. Purchases are positive, sales are negative.")
+            show_table(report.trades_table(universe, result), height=560)
+    with next(tabs):
         show_table(report.holdings_table(universe, result), height=560)
-    with tabs[1]:
+    with next(tabs):
         show_issuers(portfolio, figures, colors)
-    for tab, (column, title) in zip(tabs[2:], dimensions.items()):
+    for tab, (column, title) in zip(tabs, dimensions.items()):
         with tab:
             show_dimension(portfolio, column, title, colors)
 
@@ -375,44 +442,68 @@ def main() -> None:
     st.set_page_config(page_title="Index tracker", layout="wide")
     st.title("Corporate bond index tracker")
     settings = ask_settings()
-    inputs, files, key = ask_inputs()
-    key = f"{key}{settings}"
+    inputs, files, marks = ask_inputs()
     try:
         try:
-            universe = load_universe(inputs, settings, key)
+            universe = load_universe(inputs, settings, f"{marks}{settings}")
         except WeightsUnclear as problem:
             inputs.weights_are = ask_weights(problem)
-            key += inputs.weights_are
-            universe = load_universe(inputs, settings, key)
+            marks["index"] += inputs.weights_are
+            universe = load_universe(inputs, settings, f"{marks}{settings}")
     except DataError as error:
         st.error(plain(error))
         st.stop()
     show_data(universe, inputs)
 
     st.subheader("3. Portfolio")
-    if universe.has_lots and settings.portfolio_value:
-        st.caption(f"Output: nominals for a portfolio of {settings.portfolio_value:,.0f}.")
-    elif universe.has_lots:
-        st.caption("Output: weights. For nominals, enter the portfolio value on the left.")
-    elif settings.portfolio_value:
-        st.warning(f"Output: weights only, because the files have no {universe.lots_missing}.")
-    else:
-        st.caption("Output: weights.")
-    if st.button("Build portfolio", type="primary"):
+    current = universe.current
+    left, right = st.columns(2)
+    with left.container(border=True):
+        st.markdown("**New portfolio** from the buyable bonds")
+        if universe.has_lots and settings.portfolio_value:
+            st.caption(f"Output: nominals for a portfolio of {settings.portfolio_value:,.0f}.")
+        elif universe.has_lots:
+            st.caption("Output: weights. For nominals, enter the portfolio value on the left.")
+        elif settings.portfolio_value:
+            st.warning(f"Output: weights only, because the files have no {universe.lots_missing}.")
+        else:
+            st.caption("Output: weights.")
+        new = st.button("Build portfolio", type="secondary" if current else "primary")
+    with right.container(border=True):
+        st.markdown("**Rebalance** the current portfolio to the new index")
+        if current is None:
+            st.caption("Select the file with the current portfolio above.")
+        elif current.nominal:
+            st.caption(f"Output: trades in nominals. Portfolio value {current.value:,.0f}.")
+        else:
+            st.caption(f"Output: trades in weights, because there are {current.why_weights}.")
+        trade = st.button("Rebalance", type="primary" if current else "secondary",
+                          disabled=current is None)
+
+    # What each of the two results depends on
+    of_new = repr((marks["index"], marks["buyable"], replace(
+        settings, cash_flow=0.0, turnover=None)))
+    of_trades = repr((marks, replace(settings, portfolio_value=None)))
+    if new or trade:
         bar = st.progress(0.0, "Starting")
+        run, made_from = (rebalance, of_trades) if trade else (build, of_new)
+        if new:
+            files = {title: name for title, name in files.items() if title != "Current portfolio"}
         try:
-            st.session_state["portfolio"] = build(
+            st.session_state["portfolio"] = run(
                 inputs, settings, files, lambda share, text: bar.progress(share, text), universe)
-            st.session_state["built_from"] = key
+            st.session_state["made_from"] = made_from
         except (DataError, RuntimeError) as error:
             st.session_state.pop("portfolio", None)
             st.error(plain(error))
         bar.empty()
     portfolio = st.session_state.get("portfolio")
     if portfolio is not None:
-        if st.session_state["built_from"] != key:
+        if st.session_state["made_from"] not in (of_new, of_trades):
             st.warning("Settings or files have changed since this portfolio was built. "
-                       "Build it again to apply them.")
+                       "Build it again to apply them." if portfolio.result.trades is None else
+                       "Settings or files have changed since these trades were calculated. "
+                       "Rebalance again to apply them.")
         show(portfolio)
 
 

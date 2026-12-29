@@ -8,12 +8,13 @@ from datetime import date, datetime
 import numpy as np
 import pandas as pd
 import pytest
-from conftest import DAY, as_inputs
+from conftest import DAY, as_inputs, with_current
 
 from fi_optimizer import data
 from fi_optimizer.data import (
-    BUYABLE_FIELDS, INDEX_FIELDS, DataError, clean_rating, clean_seniority, guess_columns,
-    issuer_of, prepare, read_table, sheet_names, to_maturity, to_number, to_text, to_weight)
+    BUYABLE_FIELDS, CURRENT_FIELDS, INDEX_FIELDS, DataError, clean_rating, clean_seniority,
+    guess_columns, issuer_of, portfolio_sheet, prepare, read_table, sheet_names, to_maturity,
+    to_number, to_text, to_weight)
 from fi_optimizer.report import off_grid
 from fi_optimizer.settings import Settings, parse_edges
 
@@ -61,6 +62,23 @@ def test_headers_are_recognised(header, key):
     ("Clean Price", "price"), ("Issuer Name", "ticker"), ("Dirty Price (base ccy)", "currency")])
 def test_misleading_headers_are_not_suggested(header, key):
     assert guess_columns([header], INDEX_FIELDS)[key] is None
+
+
+@pytest.mark.parametrize("header, key", [
+    ("Nominal", "nominal"), ("Par Amount", "nominal"), ("Face Value", "nominal"),
+    ("Quantity", "nominal"), ("Position", "nominal"), ("Holding", "nominal"),
+    ("Nominal Value (local)", "nominal"), ("Market Value (base ccy)", "value"), ("MV", "value"),
+    ("Weight %", "weight"), ("Portfolio Weight", "weight"), ("MV %", "weight")])
+def test_headers_of_the_current_portfolio_are_recognised(header, key):
+    found = guess_columns([header], CURRENT_FIELDS)
+    assert {k for k, column in found.items() if column} == {key}
+
+
+@pytest.mark.parametrize("header, key", [
+    ("Min Nominal", "nominal"), ("Trade nominal", "nominal"), ("Market Value (local)", "value"),
+    ("Index Weight", "weight"), ("Active Weight", "weight"), ("Issuer Weight", "weight")])
+def test_misleading_headers_of_the_current_portfolio_are_not_suggested(header, key):
+    assert guess_columns([header], CURRENT_FIELDS)[key] is None
 
 
 def test_the_best_of_several_columns_wins():
@@ -303,6 +321,12 @@ def test_tickers_that_differ_between_the_files_are_reported():
     assert universe.bonds.set_index("id").loc["B1", "ticker"] == "BBB"
 
 
+def test_buyable_list_without_a_buyable_bond():
+    listed = pd.DataFrame({"ISIN": ["A1", "B1"], "Buyable": ["no", "no"]})
+    with pytest.raises(DataError, match=r"no bond that can be bought.*yes/no column \('Buyable'\)"):
+        ready(tiny(), listed)
+
+
 def test_lot_grid():
     amount = np.array([100_000_000, 100_000_001, 200_000_000, 50_000_000, 1_250.01, 1_250.013])
     least = np.array([100_000_000] * 4 + [1_000.0] * 2)
@@ -317,11 +341,179 @@ def test_yen_prices_that_are_not_in_base_currency_are_noticed():
     assert "base currency" in notes(ready(index, listed, portfolio_value=1e8))
 
 
+# --- current portfolio -------------------------------------------------------------------
+
+LOTS = pd.DataFrame({
+    "ISIN": ["A1", "A2", "B1", "C1"], "Dirty Price": [100.0, 110.0, 95.0, 120.0],
+    "Min Amount": 1000, "Increment": 1000})
+
+
+def owned(current, index: pd.DataFrame | None = None, buyable: pd.DataFrame | None = LOTS,
+          **changes):
+    inputs = as_inputs(tiny() if index is None else index, buyable)
+    return prepare(with_current(inputs, pd.DataFrame(current)), Settings(as_of=DAY, **changes))
+
+
+def shares(universe, column: str = "current") -> dict:
+    values = universe.bonds.set_index("id")[column]
+    return {bond: round(value, 6) for bond, value in values.items() if value}
+
+
+def test_nominals_are_valued_at_the_prices_of_the_new_files():
+    """An old price in the portfolio file does not matter if the other files have a new one."""
+    universe = owned({"ISIN": ["A1", "B1"], "Nominal": ["1,000,000", "2,000,000"],
+                      "Dirty Price": [90.0, 90.0]})
+    current = universe.current
+    assert current.nominal and current.value == 1e6 + 1.9e6 and current.bonds == 2
+    assert shares(universe) == {"A1": round(100 / 2.9, 6), "B1": round(190 / 2.9, 6)}
+    assert shares(universe, "current_nominal") == {"A1": 1e6, "B1": 2e6}
+
+
+def test_a_portfolio_file_the_way_it_really_looks():
+    lines = pd.DataFrame(
+        [["a1 Corp", "Bank A", 1_000_000, 1_000_000.0], ["B1", "Bank B", 2_000_000, 1_900_000.0],
+         ["C1", "Sold last week", 0, 0.0], ["A2", "Amount is missing", None, None],
+         ["CASH EUR", "Cash balance", 250_000, 250_000.0],
+         ["RXH7 Comdty", "Euro bund future", 20, 0.0], [None, "FX forward USD", 5_000, 5_000.0],
+         [None, "Unknown", 7_000, 7_000.0], [None, None, None, None],
+         ["Total", None, 3_262_020, 3_162_000.0], ["Source: custodian", None, None, None]],
+        columns=["ISIN", "Security Name", "Nominal", "Market Value (base ccy)"])
+    universe = owned(read_table(excel(lines, title_rows=4), "positions.xlsx"))
+    assert universe.current.value == 2.9e6
+    assert shares(universe, "current_nominal") == {"A1": 1e6, "B1": 2e6}
+    told = {n.text: n.warning for n in universe.notices if "current portfolio" in n.text}
+    assert told == {
+        "1 line in the current portfolio with totals: ignored (TOTAL 3,262,020).": False,
+        "3 lines in the current portfolio with cash or other positions that are not bonds: ignored "
+        "(CASH EUR Cash balance 250,000; RXH7 COMDTY Euro bund future 20; FX forward USD 5,000). "
+        "Cash that is to be invested can be entered in the settings under 'Rebalancing'.": True,
+        "1 line in the current portfolio without a bond ID: ignored (Unknown 7,000).": True,
+        "2 lines in the current portfolio without a nominal: ignored (A2 Amount is missing; "
+        "SOURCE: CUSTODIAN).": True}
+
+
+def test_bonds_in_the_index_are_never_mistaken_for_cash_or_totals():
+    names = ["First Cash 4.625 2028", "Total Capital 3.7 2040"]
+    universe = owned({"ISIN": ["A1", "B1"], "Name": names, "Nominal": [1e6, 1e6]})
+    assert universe.current.bonds == 2 and "ignored" not in notes(universe)
+
+
+def test_repeated_lines_of_the_current_portfolio_are_added():
+    universe = owned({"ISIN": ["A1", "B1", "A1"], "Nominal": [1e6, 2e6, 5e5]})
+    assert shares(universe, "current_nominal") == {"A1": 1.5e6, "B1": 2e6}
+    assert "1 bond listed more than once in the current portfolio: added" in notes(universe)
+
+
+@pytest.mark.parametrize("weights, expected", [
+    ([60, 40], [60, 40]), (["60%", "40%"], [60, 40]), ([0.6, 0.4], [60, 40]),
+    ([60, 37], [60, 37]), ([60.3, 40.2], [60, 40])])
+def test_weights_of_the_current_portfolio(weights, expected):
+    universe = owned({"ISIN": ["A1", "B1"], "Weight": weights})
+    assert list(shares(universe).values()) == pytest.approx(expected)
+    assert not universe.current.nominal and universe.current.value is None
+    assert ("3.00% is treated as cash to invest" in notes(universe)) == (sum(expected) < 100)
+
+
+def test_market_values_as_the_only_amount():
+    universe = owned({"ISIN": ["A1", "B1"], "Market Value": [3e6, 1e6]}, cash_flow=1e6)
+    assert shares(universe) == {"A1": 60, "B1": 20}
+    assert universe.current.value == 5e6
+    assert universe.current.why_weights == "no nominals in the current portfolio"
+
+
+def test_nominals_without_lots_give_weights():
+    universe = owned({"ISIN": ["A1", "B1"], "Nominal": [1e6, 1e6]},
+                     buyable=LOTS[["ISIN", "Dirty Price"]])
+    assert not universe.current.nominal
+    assert universe.current.why_weights == "no minimum amount and increment"
+    assert shares(universe) == {"A1": round(100 / 1.95, 6), "B1": round(95 / 1.95, 6)}
+
+
+def test_a_price_of_the_portfolio_file_is_used_only_if_there_is_no_other():
+    prices = LOTS.iloc[:3]
+    held = {"ISIN": ["A1", "C1"], "Nominal": [1e6, 1e6]}
+    universe = owned({**held, "Dirty Price": [101.0, 80.0]}, buyable=prices)
+    assert universe.current.value == 1.8e6
+    assert "1 held bond valued with the price of the current portfolio file" in notes(universe)
+    universe = owned({**held, "Market Value": [1.01e6, 0.8e6]}, buyable=prices)
+    assert universe.current.value == 1.8e6
+    with pytest.raises(DataError, match=r"1 bond in the current portfolio without a .*\(C1\)"):
+        owned(held, buyable=prices)
+
+
+def test_prices_of_the_portfolio_file_in_local_currency_are_refused():
+    """A yen price of 100 taken as base currency would make the position 150 times too large."""
+    index = tiny(Currency=["JPY", "USD", "USD", "JPY"])
+    listed = LOTS.iloc[:3].assign(**{"Dirty Price": [0.65, 99.0, 101.0]})
+    held = {"ISIN": ["A1", "B1", "C1"], "Nominal": [1e8, 1e6, 1e8], "Price": [100.0, 101.0, 98.0]}
+    with pytest.raises(DataError, match=r"not in base currency \(JPY\)"):
+        owned(held, index, listed)
+    universe = owned({**held, "Price": [0.65, 101.0, 0.64]}, index, listed)
+    assert universe.current.value == pytest.approx(0.65e6 + 1.01e6 + 0.64e6)
+
+
+def test_nominals_in_thousands_are_noticed():
+    held = {"ISIN": ["A1", "B1"], "Nominal": [1000, 2000], "Market Value": [1.0e6, 1.9e6]}
+    assert "full amounts, not thousands" in notes(owned(held))
+
+
+def test_bonds_that_cannot_stay():
+    held = {"ISIN": ["A1", "OLD", "B1", "NEW"], "Nominal": [1e6] * 4, "Dirty Price": 100.0,
+            "Ticker": ["AAA", "DDD", "BBB", ""], "Duration": [2.0, None, 6.0, 3.0]}
+    index = tiny(Ticker=["AAA", "AAA", "", "CCC"])
+    assert {b: r for b, r in zip(*owned(held, index).bonds[["id", "must_sell"]].T.values) if r} == {
+        "OLD": "Not in the index", "NEW": "Not in the index", "B1": "No ticker"}
+    allowed = owned(held, index, allow_off_index=True)
+    assert {b: r for b, r in zip(*allowed.bonds[["id", "must_sell"]].T.values) if r} == {
+        "OLD": "No duration", "NEW": "No ticker", "B1": "No ticker"}
+
+
+def test_held_bonds_that_are_not_buyable_may_stay():
+    universe = owned({"ISIN": ["A1", "C1"], "Nominal": [1e6, 1e6], "Dirty Price": 100.0},
+                     buyable=LOTS.iloc[:3])
+    bonds = universe.bonds.set_index("id")
+    assert not bonds.loc["C1", "can_buy"] and bonds.loc["C1", "must_sell"] == ""
+    assert "1 held bond that cannot be bought at the moment: kept or sold." in notes(universe)
+    assert "1 held bond without a minimum amount and increment: kept or sold completely." \
+        in notes(universe)
+
+
+def test_the_buyable_list_also_has_prices_for_bonds_that_cannot_be_bought():
+    """If it contains every bond with a yes or no, a held bond with a no is valued with it."""
+    listed = LOTS.assign(Buyable=["yes", "yes", "yes", "no"])
+    listed.loc[4] = ["OLD", 80.0, 2000, 1000, "no"]
+    universe = owned({"ISIN": ["A1", "C1", "OLD"], "Nominal": [1e6] * 3}, buyable=listed)
+    bonds = universe.bonds.set_index("id")
+    assert universe.current.value == 1e6 + 1.2e6 + 0.8e6
+    assert not bonds.loc["C1", "can_buy"] and bonds.loc["C1", "increment"] == 1000
+    assert bonds.loc["OLD", "must_sell"] == "Not in the index"
+
+
+@pytest.mark.parametrize("current, message", [
+    ({"Bond": ["A1"], "Nominal": [1e6]}, "Choose the column with the bond ID in the current"),
+    ({"ISIN": ["A1"], "Comment": ["x"]}, "Choose the column with the nominal, the market value or"),
+    ({"ISIN": ["A1", "B1"], "Nominal": [0, 0]}, "The current portfolio has no bonds"),
+    ({"ISIN": ["A1", "B1"], "Nominal": [1e6, -5e5]}, r"negative positions \(B1\)"),
+    ({"ISIN": ["0001"], "Nominal": [1e6]}, "same kind of ID"),
+    ({"ISIN": ["A1", "B1"], "Weight": [30, 12]}, "add up to 42, not to about 100%"),
+    ({"ISIN": ["A1", "B1"], "Weight": [600, 400]}, "add up to 1,000, not to about 100%")])
+def test_problems_of_the_current_portfolio_are_explained(current, message):
+    with pytest.raises(DataError, match=message):
+        owned(current)
+
+
+def test_the_sheet_with_the_portfolio_is_found():
+    assert portfolio_sheet(["Summary", "Trades", "Target portfolio"]) == "Target portfolio"
+    assert portfolio_sheet(["Summary", "Holdings", "Issuers"]) == "Holdings"
+    assert portfolio_sheet(["Notes", "Positions 2026"]) == "Positions 2026"
+    assert portfolio_sheet(["Sheet1"]) is None
+
+
 # --- settings ------------------------------------------------------------------------------
 
 def test_settings_reject_nonsense():
     for wrong in ({"issuer": -0.1}, {"max_bonds": 0}, {"bucket_edges": (3, 1)},
-                  {"portfolio_value": 0}, {"bucket_edges": ()}):
+                  {"portfolio_value": 0}, {"bucket_edges": ()}, {"turnover": -1}):
         with pytest.raises(ValueError):
             Settings(**wrong)
     assert parse_edges("1; 3, 5  7.5") == (1, 3, 5, 7.5)
@@ -330,6 +522,6 @@ def test_settings_reject_nonsense():
 
 
 def test_all_known_fields_have_unique_keys():
-    for fields in (INDEX_FIELDS, BUYABLE_FIELDS):
+    for fields in (INDEX_FIELDS, BUYABLE_FIELDS, CURRENT_FIELDS):
         assert len({f.key for f in fields}) == len(fields)
     assert np.isnan(data.to_number(cells("abc"))[0])
