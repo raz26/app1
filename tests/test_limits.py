@@ -142,7 +142,7 @@ def test_issuer_table_shows_the_weights_of_the_file(small):
 def test_issuer_caps_leave_room_for_shares_of_the_invested_amount(small, limit):
     """With up to 0.05% cash the limit has to hold for shares of the invested amount too."""
     chosen = settings(issuer=limit, portfolio_value=5e9)
-    model = _Model(prepare(as_inputs(*small), chosen), chosen, nominal=True)
+    model = _Model(prepare(as_inputs(*small), chosen), chosen, chosen.portfolio_value)
     if limit is None:
         assert (model.issuer_cap == 100).all()
     else:
@@ -191,7 +191,7 @@ def test_nominals_sit_on_the_lot_grid_and_the_money_is_invested(small, value):
 def test_a_position_just_below_its_minimum_is_not_rounded_below_it(small):
     """The solver may return 0.0199999999 for a smallest position of 0.02."""
     chosen = settings(portfolio_value=5e8)
-    model = _Model(prepare(as_inputs(*small), chosen), chosen, nominal=True)
+    model = _Model(prepare(as_inputs(*small), chosen), chosen, chosen.portfolio_value)
     weights = model.choose()
     held = weights > 0
     weights[held] = np.maximum(weights[held], model.least[held]) - 5e-8

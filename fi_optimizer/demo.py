@@ -191,3 +191,67 @@ def demo_files(
         "Min Increment": lots[:, 1].astype(int),
     })
     return benchmark, buyable
+
+
+def demo_portfolio(
+    benchmark: pd.DataFrame,
+    buyable: pd.DataFrame,
+    value: float = 500e6,
+    n_bonds: int = 1_500,
+    seed: int = 1,
+    as_of: date | None = None,
+) -> pd.DataFrame:
+    """A portfolio to rebalance: it follows last month's index, and a few of its bonds have
+    left the index since then."""
+    rng = np.random.default_rng(seed)
+    last_month = pd.Timestamp(as_of or date.today()) - pd.Timedelta(days=30)
+    listed = benchmark.merge(buyable, on="ISIN", how="left")
+    known = listed["Min Amount"].notna().to_numpy()
+    chance = np.sqrt(listed["Index Weight (%)"].to_numpy()) * np.where(known, 1.0, 0.1)
+    n_bonds = min(n_bonds, len(listed) // 2)
+    held = np.sort(rng.choice(len(listed), n_bonds, replace=False, p=chance / chance.sum()))
+
+    # --- weights: every group as heavy as in last month's index -----------------
+    years = (listed["Maturity"] - last_month).dt.days / 365.25
+    bucket = pd.cut(years, [0, 1, 3, 5, 7, 10, 15, 20, 30, 200], right=False).astype(str)
+    groups = [listed["Currency"] + bucket, *(listed[c] for c in (
+        "Rating", "Sector Level 3", "Seniority")), bucket, listed["Currency"]]
+    codes = [pd.factorize(g)[0] for g in groups]
+    index = listed["Index Weight (%)"].to_numpy()
+    issuer = pd.factorize(listed["Ticker"])[0]
+    most = np.bincount(issuer, weights=index) + 0.15
+    weight = index[held] * 100 / index[held].sum()
+    for _ in range(40):
+        own = np.bincount(issuer[held], weights=weight, minlength=len(most))
+        weight *= np.minimum(1.0, most / np.maximum(own, 1e-9))[issuer[held]]
+        for code in codes:
+            target = np.bincount(code, weights=index)
+            own = np.bincount(code[held], weights=weight, minlength=len(target))
+            weight *= (target / np.maximum(own, 1e-9))[code[held]]
+    weight *= 100 / weight.sum()
+
+    # --- nominals on the lots of each bond -----------------------------------------
+    out = listed.iloc[held].reset_index(drop=True)
+    fx = out["Currency"].map({c: v[0] for c, v in _CURRENCIES.items()})
+    price = out["Dirty Price (base ccy)"].fillna(
+        pd.Series(rng.normal(97.5, 7.0, len(out)), out.index) * fx).round(5)
+    least = out["Min Amount"].fillna(1_000 / fx.clip(upper=1).round(2)).round(-3)
+    step = out["Min Increment"].fillna(least)
+    lots = np.round((weight * value / price - least) / step)
+    out = pd.DataFrame({
+        "ISIN": out["ISIN"], "Security Name": out["Security Name"], "Ticker": out["Ticker"],
+        "Currency": out["Currency"], "Nominal": least + lots * step,
+        "Dirty Price (base ccy)": price})[lots >= 0]
+
+    # --- bonds that have fallen below one year and left the index --------------------
+    gone = benchmark[benchmark["Currency"] == "USD"].sample(4, random_state=seed)
+    left = pd.DataFrame({
+        "ISIN": [f"XX99{i:08d}" for i in range(len(gone))],
+        "Security Name": [f"{t} 3.10 {last_month + pd.Timedelta(days=362):%m/%d/%y}"
+                          for t in gone["Ticker"]],
+        "Ticker": gone["Ticker"].to_numpy(), "Currency": "USD",
+        "Nominal": np.round(value * 0.0008, -3), "Dirty Price (base ccy)": 99.8})
+    out = pd.concat([out, left], ignore_index=True)
+    out["Market Value (base ccy)"] = (
+        out["Nominal"] * out["Dirty Price (base ccy)"] / 100).round(2)
+    return out

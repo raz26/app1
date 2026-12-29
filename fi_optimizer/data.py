@@ -23,7 +23,7 @@ from datetime import date, datetime, timedelta
 import numpy as np
 import pandas as pd
 
-from .settings import Settings
+from .settings import MOST_CASH, Settings
 
 
 class DataError(ValueError):
@@ -96,9 +96,25 @@ TRADING = (
         r"increment", r"lot size|round lot|multiple")),
 )
 
+AMOUNTS = (  # what is held of a bond; one of the three is enough
+    Field("nominal", "Nominal", (
+        r"^target nominal$", r"^(nominal|notional|par|face|quantity|qty)( (value|amount))?$",
+        r"nominal|notional|\bpar\b|\bface\b|quantity|\bqty\b|nennwert",
+        r"^(position|holding|amount|unit)s?$"), r"\bmin|incr|price|weight|trade|%"),
+    Field("value", "Market value in base currency", (
+        r"market value|\bmv\b|marktwert", r"^value\b|\bvalue$"),
+        r"%|nominal|\bpar\b|face|local|date|trade|clean|\bmin"),
+    Field("weight", "Weight", (
+        r"^target %$", r"^weight ?%?$", r"weight|wgt|\bwt\b",
+        r"(mv|market value) ?%|% ?(mv|market value)"),
+        r"index|bench|bmk|active|trade|dur|contrib|issuer|sector|over"),
+)
+
 INDEX_FIELDS = (ID, WEIGHT, *CHARACTERISTICS, BUYABLE, *TRADING)
 BUYABLE_FIELDS = (ID, BUYABLE, *TRADING, *CHARACTERISTICS)
+CURRENT_FIELDS = (ID, *AMOUNTS, *TRADING, *CHARACTERISTICS)
 CATEGORIES = ("currency", "rating", "sector", "seniority")
+DETAILS = ["id", "name", "ticker", "duration", "maturity", "years", "bucket", *CATEGORIES]
 
 
 def guess_columns(columns, fields) -> dict[str, str | None]:
@@ -432,6 +448,8 @@ class Inputs:
     buyable: pd.DataFrame | None = None
     buyable_columns: dict[str, str | None] = field(default_factory=dict)
     weights_are: str | None = None  # WEIGHTS_PART or WEIGHTS_VALUES, if the user had to say
+    current: pd.DataFrame | None = None  # the portfolio held now, only for rebalancing
+    current_columns: dict[str, str | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -441,8 +459,25 @@ class Notice:
 
 
 @dataclass
+class Current:
+    """The portfolio held now, at the prices of the new files.
+
+    The bond table has the details: ``current`` in percent of the portfolio, ``current_nominal``,
+    and ``must_sell`` with the reason if a bond cannot stay.
+    """
+
+    nominal: bool        # True: trades are nominals, otherwise weights
+    why_weights: str     # what is missing for nominals
+    value: float | None  # with the cash to invest or pay out; None if only weights are known
+    source: str          # the column that counts: "nominal", "value" or "weight"
+    factor: float        # turns a weight from the file into percent, 0 for the other two
+    price_per: float     # the prices in the file are for this much nominal, 100 or 1
+    bonds: int
+
+
+@dataclass
 class Universe:
-    """All index bonds (and allowed other bonds), one row each.
+    """All index bonds (and allowed or held other bonds), one row each.
 
     ``index_weight`` is the weight from the file in percent. ``target_weight`` is
     the same scaled to add up to exactly 100; only the category and duration
@@ -460,6 +495,7 @@ class Universe:
     merged: dict[str, list[str]]  # issuers written with several tickers
     skipped: pd.Index             # rows of the index file that are no bonds
     notices: list[Notice] = field(default_factory=list)
+    current: Current | None = None
 
 
 def prepare(inputs: Inputs, settings: Settings) -> Universe:
@@ -518,8 +554,18 @@ def prepare(inputs: Inputs, settings: Settings) -> Universe:
              "index weights from the file; the other targets describe the listed bonds only.",
              True)
 
-    # --- what can be bought ------------------------------------------------
+    # --- bonds held that are not in the index --------------------------------
     bonds = bonds.reset_index(drop=True)
+    bonds["listed"] = True
+    held = None
+    if inputs.current is not None:
+        held = read_current(inputs, set(bonds["id"]), settings, note)
+        _compare_tickers(held, bonds, "current portfolio", note)
+        outside = held.loc[~held["id"].isin(bonds["id"]), DETAILS]
+        bonds = pd.concat([bonds, outside.assign(index_weight=0.0, listed=False)],
+                          ignore_index=True)
+
+    # --- what can be bought ------------------------------------------------
     bonds["why_not"] = ""
     trading = _trading(index, index_columns)
     own_flag = index_columns.get("buyable")
@@ -528,6 +574,7 @@ def prepare(inputs: Inputs, settings: Settings) -> Universe:
             bonds, inputs.buyable, inputs.buyable_columns, trading, settings, note)
     else:
         trading = trading.drop_duplicates("id").set_index("id").reindex(bonds["id"])
+        bonds.loc[~bonds["listed"], "why_not"] = "Not in the index"
         if own_flag:
             chosen = trading["buyable"].to_numpy()
             bonds.loc[~chosen.astype(bool), "why_not"] = "Not marked as buyable"
@@ -551,6 +598,7 @@ def prepare(inputs: Inputs, settings: Settings) -> Universe:
     exclude(~(bonds["duration"] >= 0), "No duration", "without a duration: not bought.")
 
     # --- issuers ----------------------------------------------------------
+    bonds["sector"] = _one_spelling(bonds["sector"])  # of all files
     bonds["issuer"] = bonds["ticker"]
     merged: dict[str, list[str]] = {}
     if settings.merge_tickers:
@@ -562,11 +610,11 @@ def prepare(inputs: Inputs, settings: Settings) -> Universe:
             note(f"{_count(len(merged), 'issuer')} written with several tickers, for example "
                  f"{_examples(merged)}: treated as one issuer. The issuer limit holds for "
                  "each ticker and for the issuer as a whole.")
-    no_ticker = bonds["ticker"] == ""
+    no_ticker = bonds["listed"] & (bonds["ticker"] == "")
     if no_ticker.any():
         note(f"{_count(no_ticker.sum(), 'index bond')} without a ticker "
              f"({bonds.loc[no_ticker, 'index_weight'].sum():.2f}% of the index).", True)
-    issuers = bonds.loc[~no_ticker, "issuer"].nunique()
+    issuers = bonds.loc[bonds["ticker"] != "", "issuer"].nunique()
     if len(bonds) > 50 and issuers > 0.9 * len(bonds):
         note(f"Almost every bond has its own ticker ({issuers:,} tickers for {len(bonds):,} "
              f"bonds). Check that column '{index_columns['ticker']}' really holds the "
@@ -574,9 +622,10 @@ def prepare(inputs: Inputs, settings: Settings) -> Universe:
 
     # --- targets ----------------------------------------------------------
     bonds["target_weight"] = bonds["index_weight"] * 100 / bonds["index_weight"].sum()
-    gap = bonds["duration"].isna()
+    no_duration = bonds["duration"].isna()
+    gap = bonds["listed"] & no_duration
     if gap.any():
-        known = bonds[~gap]
+        known = bonds[bonds["listed"] & ~gap]
         if known["index_weight"].sum() <= 0:
             raise DataError("No index bond has a duration. Check the duration column.")
         note(f"{_count(gap.sum(), 'index bond')} without a duration "
@@ -585,14 +634,21 @@ def prepare(inputs: Inputs, settings: Settings) -> Universe:
         average = (known["duration"] * known["index_weight"]).groupby(known["bucket"]).sum() \
             / known["index_weight"].groupby(known["bucket"]).sum()
         overall = np.average(known["duration"], weights=known["index_weight"])
-        bonds["duration"] = bonds["duration"].fillna(
-            bonds["bucket"].map(average).astype(float)).fillna(overall)
+        bonds.loc[gap, "duration"] = bonds.loc[gap, "bucket"].map(average).astype(float).fillna(
+            overall)
+    bonds["duration"] = bonds["duration"].fillna(0.0)  # never bought, and not in the index
 
     # --- nominals ---------------------------------------------------------
-    price_per, has_lots, lots_missing = _lots(bonds, settings, exclude, note)
+    nominal = held["nominal"].notna().any() if held is not None \
+        else settings.portfolio_value is not None
+    price_per, has_lots, lots_missing = _lots(bonds, settings, nominal, exclude, note)
+    current = None
+    bonds["current"], bonds["must_sell"] = 0.0, ""
+    if held is not None:
+        current = value_current(bonds, held, no_duration, has_lots, lots_missing, settings, note)
 
     bonds["can_buy"] = bonds["why_not"] == ""
-    if not bonds["can_buy"].any():
+    if held is None and not bonds["can_buy"].any():
         raise DataError("No bond can be bought. " + " ".join(n.text for n in notices if n.warning))
 
     available = {"ticker", "duration", "maturity"} | {
@@ -601,8 +657,9 @@ def prepare(inputs: Inputs, settings: Settings) -> Universe:
         if c not in available:
             note(f"The index file has no column for {c}: {c} is not matched.", True)
         blank = bonds[c] == ""
-        if c in available and blank.any():
-            note(f"{_count(blank.sum(), 'bond')} without a {c}: shown as 'Unknown'.", True)
+        concerned = blank & (bonds["listed"] | (bonds["must_sell"] == ""))
+        if c in available and concerned.any():
+            note(f"{_count(concerned.sum(), 'bond')} without a {c}: shown as 'Unknown'.", True)
         bonds.loc[blank, c] = "Unknown"
     present = set(bonds["bucket"])
     order = {
@@ -618,7 +675,7 @@ def prepare(inputs: Inputs, settings: Settings) -> Universe:
     return Universe(
         bonds=bonds, factor=factor, total=total * factor, order=order, available=available,
         has_lots=has_lots, lots_missing=lots_missing, price_per=price_per, merged=merged,
-        skipped=skipped, notices=notices)
+        skipped=skipped, notices=notices, current=current)
 
 
 def _no_bond(rows: pd.DataFrame) -> pd.Series:
@@ -684,8 +741,14 @@ def _trading(table, columns) -> pd.DataFrame:
 def _join_buyable(bonds, table, columns, trading, settings, note):
     if not columns.get("id"):
         raise DataError("Choose the column with the bond ID in the buyable list.")
-    wanted = _trading(table, columns)
-    wanted = wanted[wanted["buyable"] & (wanted["id"] != "")]
+    listed = _trading(table, columns)
+    listed = listed[listed["id"] != ""]
+    wanted = listed[listed["buyable"]]
+    if wanted.empty:
+        flag = columns.get("buyable")
+        raise DataError("The buyable list has no bond that can be bought. Check the column with "
+                        f"the bond ID ('{columns['id']}')" + (
+                            f" and the yes/no column ('{flag}')." if flag else "."))
     repeated = wanted["id"].duplicated()
     if repeated.any():
         note(f"{_count(repeated.sum(), 'repeated line')} in the buyable list ignored.")
@@ -700,22 +763,16 @@ def _join_buyable(bonds, table, columns, trading, settings, note):
 
     details = None
     if any(columns.get(f.key) for f in CHARACTERISTICS):
-        details = _characteristics(table, columns, settings, lambda *_: None).loc[wanted.index]
-        both = details[known.to_numpy() & (details["ticker"] != "").to_numpy()]
-        in_file = both["id"].map(bonds.drop_duplicates("id").set_index("id")["ticker"])
-        differ = in_file.map(issuer_of) != both["ticker"].map(issuer_of)
-        if differ.any():
-            i = differ.idxmax()
-            note(f"{_count(differ.sum(), 'bond')} with a different ticker in the two files, for "
-                 f"example {both.at[i, 'id']}: {in_file[i] or 'none'} in the index file, "
-                 f"{both.at[i, 'ticker']} in the buyable list. The ticker of the index file is "
-                 "used.", True)
+        details = _characteristics(table, columns, settings, lambda *_: None)
+        _fill_gaps(bonds, details.loc[listed.index])
+        details = details.loc[wanted.index]
+        _compare_tickers(details, bonds, "buyable list", note)
 
     if not known.all():
         outside = _count((~known).sum(), "buyable bond")
         if settings.allow_off_index and details is not None:
             extra = details[~known.to_numpy() & ~details["id"].isin(bonds["id"]).to_numpy()]
-            extra = extra.assign(index_weight=0.0, why_not="")
+            extra = extra.assign(index_weight=0.0, listed=False, why_not="")
             bonds = pd.concat([bonds, extra], ignore_index=True)
             note(f"{outside} not in the index: may be bought, with an index weight of 0.")
         else:
@@ -725,15 +782,39 @@ def _join_buyable(bonds, table, columns, trading, settings, note):
         chosen &= bonds["index_weight"] > 0
     bonds.loc[~chosen, "why_not"] = "Not in the buyable list"
 
-    # Prices and lots of the buyable list win over those of the index file.
-    lots = wanted.set_index("id").reindex(bonds["id"])
+    # Prices and lots of the buyable list win over those of the index file. Bonds that are listed
+    # as not buyable have them too: they may be held.
+    lots = listed.drop_duplicates("id").set_index("id").reindex(bonds["id"])
     own = trading.drop_duplicates("id").set_index("id").reindex(bonds["id"])
     for key in ("price", "min_amount", "increment"):
         lots[key] = lots[key].fillna(own[key]).astype(float)
     return bonds, lots
 
 
-def _lots(bonds, settings, exclude, note) -> tuple[float, bool, str]:
+def _compare_tickers(details, bonds, name: str, note) -> None:
+    """Say so if another file has other tickers than the index file, which counts."""
+    in_index = bonds[bonds["index_weight"] > 0].drop_duplicates("id").set_index("id")["ticker"]
+    both = details[details["id"].isin(in_index.index) & (details["ticker"] != "")]
+    in_file = both["id"].map(in_index)
+    differ = in_file.map(issuer_of) != both["ticker"].map(issuer_of)
+    if differ.any():
+        i = differ.idxmax()
+        note(f"{_count(differ.sum(), 'bond')} with a different ticker in the two files, for "
+             f"example {both.at[i, 'id']}: {in_file[i] or 'none'} in the index file, "
+             f"{both.at[i, 'ticker']} in the {name}. The ticker of the index file is used.", True)
+
+
+def _fill_gaps(bonds, details) -> None:
+    """Details of held bonds outside the index that only the buyable list has."""
+    more = details.drop_duplicates("id").set_index("id").reindex(bonds["id"])
+    for column in DETAILS[1:]:
+        gap = ~bonds["listed"] & (bonds[column].isna() | bonds[column].isin(["", "No maturity"]))
+        gap &= more[column].notna().to_numpy()
+        if gap.any():
+            bonds.loc[gap, column] = more[column].to_numpy()[gap]
+
+
+def _lots(bonds, settings, nominal, exclude, note) -> tuple[float, bool, str]:
     """Check price, minimum amount and increment; decide whether nominals are possible."""
     usable = bonds["why_not"] == ""
     missing = []
@@ -741,13 +822,12 @@ def _lots(bonds, settings, exclude, note) -> tuple[float, bool, str]:
         missing.append("dirty price")
     if not (bonds.loc[usable, ["min_amount", "increment"]] > 0).any().any():
         missing.append("minimum amount and increment")
-    if missing:
-        return 100.0, False, " and ".join(missing)
-
     median = float(bonds.loc[usable & (bonds["price"] > 0), "price"].median())
-    price_per = settings.price_per or (100.0 if median > 5 else 1.0)
+    price_per = quoted_per(median, settings)
     bonds["price"] = bonds["price"] / price_per
-    if settings.portfolio_value is None:
+    if missing:
+        return price_per, False, " and ".join(missing)
+    if not nominal:
         return price_per, True, ""
 
     note(f"Dirty prices are read as base currency per {price_per:g} nominal (the middle one is "
@@ -762,14 +842,236 @@ def _lots(bonds, settings, exclude, note) -> tuple[float, bool, str]:
     exclude(bonds["min_amount"].isna(), "No minimum amount",
             "without a minimum amount or increment: not bought.")
 
-    yen = usable & (bonds["currency"] == "JPY") & (bonds["price"] > 0)
-    other = usable & (bonds["currency"] != "JPY") & (bonds["price"] > 0)
-    if yen.any() and other.any():
-        ratio = bonds.loc[yen, "price"].median() / bonds.loc[other, "price"].median()
-        if ratio > 0.1:
-            note("The prices of JPY bonds are about as high as those of other bonds. Prices "
-                 "must be in the base currency of the portfolio; check the price column.", True)
+    if _yen_like_others(bonds.loc[usable, "price"], bonds["currency"]):
+        note("The prices of JPY bonds are about as high as those of other bonds. Prices "
+             "must be in the base currency of the portfolio; check the price column.", True)
     return price_per, True, ""
+
+
+def _yen_like_others(price: pd.Series, currency: pd.Series) -> bool:
+    """Prices of JPY bonds in base currency are far below those of other bonds."""
+    price = price[price > 0]
+    yen = currency.reindex(price.index) == "JPY"
+    return bool(yen.any() and not yen.all()
+                and price[yen].median() > 0.1 * price[~yen].median())
+
+
+# --------------------------------------------------------------------------
+# The portfolio held now
+# --------------------------------------------------------------------------
+
+_CASH = (r"(?<![A-Z])CASH(?![A-Z])|\b(?:CURNCY|COMDTY|INDEX)\b|\bFX\b|\bFORWARDS?\b|\bFUTURES?\b|"
+         r"\bDEPOSITS?\b|\bREPO\b|\bMONEY MARKET\b")
+_TOTAL = r"\bTOTAL\b|^SUMM?E?$"
+_ISIN = r"[A-Z]{2}[A-Z0-9]{9}\d"
+
+
+def read_current(inputs: Inputs, known: set[str], settings: Settings, note) -> pd.DataFrame:
+    """One row per bond held, with its details if the file has them."""
+    table, columns = inputs.current, inputs.current_columns
+    if not columns.get("id"):
+        raise DataError("Choose the column with the bond ID in the current portfolio.")
+    given = [f for f in AMOUNTS if columns.get(f.key)]
+    if not given:
+        raise DataError("Choose the column with the nominal, the market value or the weight in "
+                        "the current portfolio.")
+    rows = _characteristics(table, columns, settings, lambda *_: None)
+    rows = rows.join(_trading(table, columns)[["price", "min_amount", "increment"]])
+    for f in AMOUNTS:
+        rows[f.key] = to_number(table[columns[f.key]], whole=True) if f in given else np.nan
+
+    def ignore(mask: pd.Series, text: str, warning: bool = True, hint: str = "") -> None:
+        nonlocal rows
+        if mask.any():
+            some = rows.loc[mask].head(3)
+            size = some[[f.key for f in given]].bfill(axis=1).iloc[:, 0]
+            amount = ["" if v != v else f"{v:,.10g}" for v in size]
+            some = "; ".join(" ".join(filter(None, texts))
+                             for texts in zip(some["id"], some["name"], amount))
+            note(f"{_count(mask.sum(), 'line')} in the current portfolio {text}: ignored ({some})."
+                 f"{hint}", warning)
+            rows = rows[~mask]
+
+    # Positions of zero and lines without any ID or amount are nothing that is held.
+    amounts = rows[[f.key for f in given]]
+    rows = rows[amounts.fillna(0).ne(0).any(axis=1)
+                | (amounts.isna().all(axis=1) & (rows["id"] != ""))]
+    name = rows["name"].str.upper()
+    unknown, no_id = ~rows["id"].isin(known), rows["id"] == ""
+    ignore(unknown & (rows["id"].str.contains(_TOTAL)
+                      | (no_id & ((name == "") | name.str.contains(_TOTAL)))),
+           "with totals", False)
+    ignore((unknown & (rows["id"].str.contains(_CASH) | (
+        name.str.contains(_CASH) & ~rows["id"].str.fullmatch(_ISIN)))).reindex(rows.index),
+        "with cash or other positions that are not bonds",
+        hint=" Cash that is to be invested can be entered in the settings under 'Rebalancing'.")
+    ignore(rows["id"] == "", "without a bond ID")
+    blank = rows[given[0].key].isna()
+    ignore(blank, f"without a {given[0].label.lower()}", bool(
+        (rows["id"].isin(known) | rows["id"].str.fullmatch(_ISIN))[blank].any()))
+
+    twice = rows["id"].duplicated()
+    if twice.any():
+        note(f"{_count(rows.loc[twice, 'id'].nunique(), 'bond')} listed more than once in the "
+             "current portfolio: added together.")
+        groups = rows.groupby("id")
+        whole = groups[[f.key for f in given]].agg(lambda v: v.sum(skipna=False))
+        known_ones = groups[["price", "min_amount", "increment"]].first()
+        rows = rows[~twice].copy()
+        for key, values in {**whole, **known_ones}.items():
+            rows[key] = rows["id"].map(values)
+    rows = rows[rows[given[0].key] != 0]
+    if rows.empty:
+        raise DataError("The current portfolio has no bonds. Check that the right sheet and the "
+                        f"right column for the {given[0].label.lower()} are chosen.")
+    short = rows.loc[rows[given[0].key] < 0, "id"]
+    if len(short):
+        raise DataError(f"The current portfolio has negative positions ({', '.join(short[:3])}). "
+                        "Only bonds that are held can be rebalanced.")
+    if not rows["id"].isin(known).any():
+        raise DataError(
+            "None of the bonds in the current portfolio is in the index file. Index: "
+            f"{', '.join(sorted(known)[:3])}. Current portfolio: {', '.join(rows['id'].head(3))}. "
+            "Check that both files use the same kind of ID.")
+    return rows
+
+
+def value_current(bonds, held, no_duration, has_lots, lots_missing, settings, note) -> Current:
+    """What each bond held is worth, as a share of the portfolio, and which ones cannot stay."""
+    mine, of = bonds["id"].isin(held["id"]), held.set_index("id")
+
+    def own(key: str) -> pd.Series:
+        values = bonds["id"].map(of[key]).astype(float)
+        return values.where(values > 0)
+
+    # --- value: nominal times price, market value, or only a weight ------------------
+    amount, price = own("nominal"), bonds["price"].where(bonds["price"] > 0)
+    known = amount.notna().any()
+    nominal = bool(has_lots and known)
+    # Bonds with a new price as well show whether the file quotes per 100 or per 1 nominal.
+    ratio = (own("price") / price).dropna()
+    if len(ratio):
+        price_per = 100.0 if ratio.median() > 10 else 1.0
+    else:
+        price_per = quoted_per(held["price"].dropna().median(), settings)
+    if known:
+        given = (own("value") / amount).fillna(own("price") / price_per)
+        price = _add_prices(price, given, mine, bonds["currency"], note)
+    money = amount * price if known else own("value")
+    unpriced = bonds.loc[mine & money.isna(), "id"]
+    if len(unpriced):
+        if nominal or own("weight")[mine].isna().any():
+            raise DataError(
+                f"{_count(len(unpriced), 'bond')} in the current portfolio without a price in any "
+                f"of the files ({', '.join(unpriced[:5])}), so the portfolio cannot be valued. Add "
+                "the dirty price or the market value in base currency to the current portfolio.")
+        value, source = None, "weight"
+        share, factor = _own_weights(own("weight"), settings, note)
+    else:
+        total = float(money.sum())
+        value = total + settings.cash_flow
+        if not value > 0:
+            raise DataError(f"The current portfolio is worth {total:,.0f}. It is not possible to "
+                            f"pay out {-settings.cash_flow:,.0f}.")
+        share, source, factor = money * 100 / value, "nominal" if known else "value", 0.0
+        stated = own("value")
+        if known and stated[mine].notna().all() and not 0.8 < stated.sum() / total < 1.25:
+            note(f"The market values in the current portfolio add up to {stated.sum():,.0f}, but "
+                 f"the nominals are worth {total:,.0f} at the prices of the files. Check that the "
+                 "nominals are full amounts, not thousands, and that the market values are in "
+                 "base currency.", True)
+    bonds["current"] = share.fillna(0.0)
+
+    # --- what a trade needs ------------------------------------------------------------
+    if nominal:
+        bonds["price"], bonds["current_nominal"] = price, amount.fillna(0.0)
+        size = {k: bonds[k].where(bonds[k] > 0).fillna(own(k)) for k in ("min_amount", "increment")}
+        bonds["min_amount"] = size["min_amount"].fillna(size["increment"])
+        bonds["increment"] = size["increment"].fillna(size["min_amount"])
+        unknown = mine & bonds["increment"].isna()
+        if unknown.any():
+            note(f"{_count(unknown.sum(), 'held bond')} without a minimum amount and increment: "
+                 "kept or sold completely.")
+
+    # --- what cannot stay --------------------------------------------------------------
+    def must_sell(mask: pd.Series, reason: str, text: str, warning: bool = True) -> None:
+        mask = mask & mine & (bonds["must_sell"] == "")
+        if mask.any():
+            bonds.loc[mask, "must_sell"] = reason
+            weight = bonds.loc[mask, "current"].sum()
+            note(f"{_count(mask.sum(), 'held bond')} ({weight:.2f}% of the portfolio) {text}",
+                 warning or weight > 5)
+
+    if not settings.allow_off_index:
+        must_sell(bonds["index_weight"] == 0, "Not in the index",
+                  "not in the index: sold completely.", False)
+    must_sell(bonds["ticker"] == "", "No ticker",
+              "without a ticker: sold completely, because the issuer limit cannot be checked.")
+    must_sell(~bonds["listed"] & no_duration, "No duration",
+              "neither in the index nor with a duration in the other files: sold completely.")
+    stuck = mine & (bonds["must_sell"] == "") & (bonds["why_not"] != "")
+    if stuck.any():
+        note(f"{_count(stuck.sum(), 'held bond')} that cannot be bought at the moment: kept or "
+             "sold.")
+
+    why = "" if nominal else f"no {lots_missing}" if known else \
+        "no nominals in the current portfolio"
+    return Current(nominal=nominal, why_weights=why, value=value, source=source, factor=factor,
+                   price_per=price_per, bonds=int(mine.sum()))
+
+
+def _add_prices(price, given, mine, currency, note) -> pd.Series:
+    """Held bonds without a price in the new files take the one of the portfolio file."""
+    use = mine & price.isna() & given.notna()
+    if not use.any():
+        return price
+    # Bonds with both prices show whether those of the portfolio file are in base currency.
+    ratio = (given / price)[mine].groupby(currency[mine]).median().dropna()
+    wrong = set(ratio.index[(ratio > 1.3) | (ratio < 1 / 1.3)])
+    if "JPY" not in ratio and _yen_like_others(given[mine], currency):
+        wrong.add("JPY")
+    if wrong & set(currency[use]) or (wrong and (currency[use] == "").any()):
+        raise DataError(
+            "The prices or market values in the current portfolio are not in base currency "
+            f"({', '.join(sorted(wrong))}). They are needed for {_count(use.sum(), 'held bond')} "
+            "without a price in the other files. Choose a column in base currency.")
+    off = ratio[(ratio - 1).abs() > 0.05]
+    note(f"{_count(use.sum(), 'held bond')} valued with the price of the current portfolio file, "
+         "because the other files have none." + (
+             " Check that it is in base currency: for the other bonds it differs from the new "
+             "price by " + ", ".join(f"{100 * (r - 1):+.0f}% ({c})" for c, r in off.items()) + "."
+             if len(off) else ""), len(off) > 0)
+    return price.where(~use, given)
+
+
+def _own_weights(weight: pd.Series, settings: Settings, note) -> tuple[pd.Series, float]:
+    """Weights of the portfolio file in percent. What is missing to 100% is cash."""
+    total = weight.sum()
+    factor = next((f for full, f in ((1.0, 100.0), (100.0, 1.0)) if 0.5 <= total / full <= 1.01),
+                  None)
+    if factor is None:
+        raise DataError(f"The weights in the current portfolio add up to {total:,.4g}, not to "
+                        "about 100%. Check the weight column.")
+    total *= factor
+    if total < 100 - MOST_CASH:
+        note(f"The weights in the current portfolio add up to {total:.2f}%. The other "
+             f"{100 - total:.2f}% is treated as cash to invest.", True)
+    if settings.cash_flow:
+        note("Cash to invest or pay out is not used, because the current portfolio has only "
+             "weights.", True)
+    factor *= min(1.0, 100 / total)
+    return weight * factor, factor
+
+
+def portfolio_sheet(names: list[str]) -> str | None:
+    """The sheet of a workbook that most likely holds the portfolio."""
+    return next((n for word in ("target", "holding", "portfolio", "position") for n in names
+                 if word in n.lower()), None)
+
+
+def quoted_per(median: float, settings: Settings) -> float:
+    """Prices are per 100 nominal, unless they are around 1."""
+    return settings.price_per or (1.0 if median <= 5 else 100.0)
 
 
 def is_yes(flags: pd.Series) -> pd.Series:

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pandas as pd
 
 from .audit import audit
-from .data import Inputs, Universe, prepare
+from .data import DataError, Inputs, Universe, prepare
 from .optimizer import Progress, Result, optimize
+from .rebalance import find_trades
 from .report import workbook
 from .settings import Settings
 
@@ -33,10 +34,25 @@ class Portfolio:
 
 def build(inputs: Inputs, settings: Settings, files: dict[str, str] | None = None,
           progress: Progress | None = None, universe: Universe | None = None) -> Portfolio:
+    """A new portfolio. A current one in the inputs does not matter."""
+    if inputs.current is not None:
+        inputs, universe = replace(inputs, current=None, current_columns={}), None
+    return _run(optimize, inputs, settings, files, progress, universe)
+
+
+def rebalance(inputs: Inputs, settings: Settings, files: dict[str, str] | None = None,
+              progress: Progress | None = None, universe: Universe | None = None) -> Portfolio:
+    """The trades from the current portfolio to a target portfolio that meets the limits."""
+    if inputs.current is None:
+        raise DataError("Select the file with the current portfolio first.")
+    return _run(find_trades, inputs, settings, files, progress, universe)
+
+
+def _run(solve, inputs, settings, files, progress, universe) -> Portfolio:
     """Optimize, write the Excel file, check that file, and add the findings to it."""
     report = progress or (lambda share, text: None)
     universe = universe or prepare(inputs, settings)
-    result = optimize(universe, settings, lambda share, text: report(share * 0.9, text))
+    result = solve(universe, settings, lambda share, text: report(share * 0.9, text))
     report(0.92, "Writing the Excel file")
     plain = workbook(universe, result, settings, inputs, files or {})
     report(0.96, "Checking every limit against the input files")
